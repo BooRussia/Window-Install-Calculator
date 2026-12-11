@@ -27978,6 +27978,21 @@ function _verifyOwnerShare(verifyId) {
   };
 }
 // Public link: #/v/<code>. No sign-in; reads and saves through the verify_share_* functions.
+// Sun mode: high-contrast paper look for bright job sites. Remembered on this device.
+function _verifyTheme() {
+  try { if (localStorage.getItem("anchor_verify_sun") === "1") return "paper"; } catch (_) {}
+  return document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+}
+let _verifyResume = null;
+const _verifyTakeResume = () => { const r = _verifyResume; _verifyResume = null; return r; };
+function _verifySunMode(on, resume) {
+  try { localStorage.setItem("anchor_verify_sun", on ? "1" : "0"); } catch (_) {}
+  // the 3D scene's colours are built at mount, so rebuild it and put the user back where they were
+  _verifyResume = resume || null;
+  if (_verifyApp) { try { _verifyApp.destroy(); } catch (_) {} _verifyApp = null; }
+  _verifySlug = null;
+  handleVerifyHashRoute();
+}
 async function openVerifyShared(token, view) {
   const s = document.getElementById("verifyScreen");
   if (!s || _verifyOpening) return;
@@ -27992,8 +28007,8 @@ async function openVerifyShared(token, view) {
     if (!res || !res.data) { _verifyMessage('<div style="font:400 22px Anton,Impact,sans-serif;letter-spacing:.06em;color:#C9A558">LINK NOT AVAILABLE</div><p style="margin-top:8px">This 3D verifier link was turned off or replaced. Ask whoever sent it for a new one.</p>', true); return; }
     const store = _verifyMakeStore("v_" + token, _verifyRowsToResults(res.checks), _verifyShareTransport(token));
     const mod = await import("./verify/verify.js");
-    const theme = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
-    _verifyApp = await mod.mountVerify(s, { jobData: res.data, store, theme, initialTab: view === "order" ? "order" : "3d", initialView: view });
+    const theme = _verifyTheme();
+    _verifyApp = await mod.mountVerify(s, { jobData: res.data, store, theme, initialTab: view === "order" ? "order" : "3d", initialView: view, onSunMode: _verifySunMode, resume: _verifyTakeResume() });
     _verifySlug = "v:" + token; _verifyCtx = { store };
     if (view === "walk") _verifyApp.startWalk(0);
   } catch (e) {
@@ -28027,8 +28042,8 @@ async function openVerify(slug, view) {
     if (cErr) throw cErr;
     const store = _verifyMakeStore(vj.id, _verifyRowsToResults(checks), _verifyOwnerTransport(vj.id));
     const mod = await import("./verify/verify.js");
-    const theme = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
-    _verifyApp = await mod.mountVerify(s, { jobData: vj.data, store, theme, initialTab: view === "order" ? "order" : "3d", initialView: view, onClose: closeVerify, share: _verifyOwnerShare(vj.id) });
+    const theme = _verifyTheme();
+    _verifyApp = await mod.mountVerify(s, { jobData: vj.data, store, theme, initialTab: view === "order" ? "order" : "3d", initialView: view, onClose: closeVerify, share: _verifyOwnerShare(vj.id), onSunMode: _verifySunMode, resume: _verifyTakeResume() });
     _verifySlug = slug; _verifyCtx = { id: vj.id, store };
     if (view === "walk") _verifyApp.startWalk(0);
     try { window.track("verify_opened", {}); } catch (_) {}

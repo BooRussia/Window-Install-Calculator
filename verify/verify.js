@@ -114,6 +114,13 @@ const THEMES = {
     hard: 0x323b4b, lawn: 0x14261f, hemiSky: 0x9db7ff, hemiGround: 0x1a2030, hemi: 0.75, key: 0xffe2b8, keyI: 2.3, fill: 0x6f94ff, fillI: 0.45,
     roof: 0x59606b, roofEdge: 0x1c2027, shadow: 0.45, stars: true, exposure: 1.05
   },
+  // Sun mode: paper-white, black ink, for reading the numbers in bright sun on site
+  paper: {
+    skyTop: 0xffffff, skyMid: 0xffffff, skyHorizon: 0xf2f2ee, glow: 0xffffff, glowAmt: 0,
+    fog: 0xffffff, ground: 0xffffff, groundNear: 0xffffff, gridMinor: 0xd4d4d4, gridMajor: 0x8c8c8c, gridAlpha: 0.9,
+    hard: 0xdddddd, lawn: 0xeeeeee, hemiSky: 0xffffff, hemiGround: 0xc8c8c8, hemi: 1.25, key: 0xffffff, keyI: 1.7, fill: 0xffffff, fillI: 0.35,
+    roof: 0x5c6066, roofEdge: 0x000000, shadow: 0.22, stars: false, exposure: 1.0
+  },
   light: {
     skyTop: 0x4f8ccc, skyMid: 0x9fc3e6, skyHorizon: 0xece6da, glow: 0xffd9a0, glowAmt: 0.18,
     fog: 0xdfe4e6, ground: 0xc9d0c6, groundNear: 0xdbe0d6, gridMinor: 0xa9b3aa, gridMajor: 0xb58f4a, gridAlpha: 0.7,
@@ -132,7 +139,7 @@ export async function mountVerify(root, opts = {}) {
   // Anchor's store writes each opening to Supabase (verify_checks); without one, results stay in memory.
   const store = opts.store || { results: {}, save() {}, clearAll() {}, onStatus() {} };
   const R = job.rules, M = job.model;
-  const themeName = opts.theme === "light" ? "light" : "dark";
+  const themeName = opts.theme === "paper" ? "paper" : opts.theme === "light" ? "light" : "dark";
   const TH = THEMES[themeName];
   const disposers = [];
   const on = (t, ev, fn, o) => { t.addEventListener(ev, fn, o); disposers.push(() => t.removeEventListener(ev, fn, o)); };
@@ -164,6 +171,7 @@ export async function mountVerify(root, opts = {}) {
           <button class="vf-btn on" data-vf="roof">Roof</button>
           <button class="vf-btn on" data-vf="tags">Tags</button>
           <button class="vf-btn" data-vf="rules">Rules</button>
+          ${opts.onSunMode ? `<button class="vf-btn${themeName === "paper" ? " on" : ""}" data-vf="sun" title="High-contrast black-on-white for bright sun">Sun mode</button>` : ""}
         </div>
       </div>
     </div>
@@ -223,6 +231,9 @@ export async function mountVerify(root, opts = {}) {
   controls.minDistance = 3; controls.maxDistance = 420;
 
   const [CX, CY] = M.center, UP = new THREE.Vector3(0, 1, 0);
+  const HOME_T = new THREE.Vector3(2, 5, 2), HOME_OFF = new THREE.Vector3(-94, 55, 78), HOME_D = HOME_OFF.length(), HOME_DIR = HOME_OFF.clone().normalize();
+  const HOME_PTS = [...M.outline.flatMap(p => [new THREE.Vector3(p[0] - CX, 0, p[1] - CY), new THREE.Vector3(p[0] - CX, 20, p[1] - CY)]),
+    ...(M.elevations || []).map(([, x, y]) => new THREE.Vector3(x - CX, 0, y - CY))];
   const W = (x, y, h = 0) => new THREE.Vector3(x - CX, h, y - CY);
   const POLY = M.outline.map(p => [p[0], p[1]]);
   function pip([x, y], poly) { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const [xi, yi] = poly[i], [xj, yj] = poly[j]; if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) c = !c; } return c; }
@@ -266,7 +277,8 @@ export async function mountVerify(root, opts = {}) {
   shadowCatcher.rotation.x = -Math.PI / 2; shadowCatcher.position.y = -0.44; shadowCatcher.receiveShadow = true; scene.add(shadowCatcher);
   const shapeFrom = (poly) => new THREE.Shape(poly.map(p => new THREE.Vector2(p[0] - CX, -(p[1] - CY))));
   const flat = (poly, color, y, depth = 0.05) => { const m = new THREE.Mesh(new THREE.ExtrudeGeometry(shapeFrom(poly), { depth, bevelEnabled: false }), new THREE.MeshStandardMaterial({ color, roughness: 1 })); m.rotation.x = -Math.PI / 2; m.position.y = y; m.receiveShadow = true; scene.add(m); return m; };
-  for (const h of (M.hardscape || [])) flat(h.poly, TH.hard, -0.46, 0.03);
+  // Driveway / walkway slabs (M.hardscape) are intentionally not drawn: they flickered
+  // through the ground and add nothing to verifying openings.
   flat(POLY, 0xd9d6cf, -0.44, 0.4);
 
   /* ---- lights ---- */
@@ -344,6 +356,15 @@ export async function mountVerify(root, opts = {}) {
     if (!best) { console.warn("[verify] no wall for", o.id); continue; }
     o.el = best; best.holes.push({ u0: o.u - hw / 2, u1: o.u + hw / 2, y0: o.s, y1: o.s + hh });
   }
+  // Tuck wall tops just under the roof. A gable wall's sloped top lies in exactly the same plane as
+  // the roof above it, so the two flickered through each other; a centred clerestory wall's outer
+  // half stood ~2" proud of the roof edge. Never lower a top past an opening's head.
+  for (const el of elements) {
+    const sloped = el.top.some(t => Math.abs(t[1] - el.top[0][1]) > .01), drop = el.centered ? .33 : sloped ? .2 : 0;
+    if (!drop) continue;
+    const head = Math.max(el.bottom, ...el.holes.map(h => h.y1)) + .05;
+    el.top = el.top.map(([f, h]) => [f, h > el.bottom + .3 ? Math.max(head, h - drop) : h]);
+  }
   const wallGroup = new THREE.Group(); scene.add(wallGroup);
   for (const el of elements) {
     const L = el.L, b = el.bottom, eps = .03;
@@ -402,7 +423,35 @@ export async function mountVerify(root, opts = {}) {
   }
   for (const f of (M.flatRoofs || [])) { const m = new THREE.Mesh(new THREE.BoxGeometry(f.x1 - f.x0, .5, f.y1 - f.y0), MAT.porch); m.position.copy(W((f.x0 + f.x1) / 2, (f.y0 + f.y1) / 2, f.h + .25)); m.castShadow = m.receiveShadow = true; m.userData.solid = m.material; m.userData.ghost = ghostMat(m.material); roofGroup.add(m); ghostables.push(m); }
   const elevLabels = [];
-  for (const [t, x, y] of (M.elevations || [])) { const d = document.createElement("div"); d.className = "vf-elev"; d.textContent = t; const o = new CSS2DObject(d); o.position.copy(W(x, y, 0)); scene.add(o); elevLabels.push(o); }
+  // FRONT / REAR / LEFT SIDE / RIGHT SIDE painted flat on the ground outside each side, each one
+  // reading the right way up for someone standing on that side looking at the house.
+  {
+    const ink = themeName === "paper" ? "#000000" : themeName === "light" ? "#8a6a2e" : "#c9a558";
+    const paint = (t) => {
+      const fs = 120, cv = document.createElement("canvas"), cx = cv.getContext("2d"), font = `400 ${fs}px Anton, Impact, "Arial Narrow", sans-serif`;
+      cx.font = font; const sp = fs * 0.16, tw = [...t].reduce((a, ch) => a + cx.measureText(ch).width + sp, -sp);
+      cv.width = Math.ceil(tw + fs * 0.4); cv.height = Math.ceil(fs * 1.3);
+      cx.font = font; cx.fillStyle = ink; cx.textBaseline = "middle"; let x = fs * 0.2;
+      for (const ch of t) { cx.fillText(ch, x, cv.height / 2); x += cx.measureText(ch).width + sp; }
+      return cv;
+    };
+    const SIZE = 8;   // letter height on the ground, feet
+    for (const [t, x, y] of (M.elevations || [])) {
+      // outward direction = from the house centre toward the label, snapped to the nearest axis
+      const dx = x - CX, dz = y - CY, n = Math.abs(dx) > Math.abs(dz) ? new THREE.Vector3(Math.sign(dx), 0, 0) : new THREE.Vector3(0, 0, Math.sign(dz));
+      const cv = paint(t), tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(SIZE * cv.width / cv.height, SIZE),
+        new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.85, depthWrite: false, toneMapped: false, fog: true, polygonOffset: true, polygonOffsetFactor: -4 }));
+      const up = n.clone().negate(), right = new THREE.Vector3().crossVectors(up.clone().negate(), new THREE.Vector3(0, 1, 0)).negate();
+      // basis: plane X → reading direction, plane Y → toward the house, plane normal → sky
+      mesh.matrixAutoUpdate = false;
+      const pos = W(x, y, -0.4).add(n.clone().multiplyScalar(4));
+      mesh.matrix.makeBasis(right, up, new THREE.Vector3(0, 1, 0)).setPosition(pos);
+      mesh.renderOrder = 2; scene.add(mesh); elevLabels.push(mesh);
+      // Anton may still be loading: repaint once it's ready
+      if (document.fonts && document.fonts.load) document.fonts.load("400 120px Anton").then(() => { const c2 = paint(t); tex.image = c2; tex.needsUpdate = true; mesh.geometry.dispose(); mesh.geometry = new THREE.PlaneGeometry(SIZE * c2.width / c2.height, SIZE); }).catch(() => {});
+    }
+  }
 
   /* ---------------- opening objects ---------------- */
   const bx = (w, h, d, x, y, z, mat) => { const m = new THREE.Mesh(new THREE.BoxGeometry(Math.max(w, .01), Math.max(h, .01), d), mat); m.position.set(x, y, z); m.castShadow = true; return m; };
@@ -621,7 +670,21 @@ export async function mountVerify(root, opts = {}) {
     if (size().w > 820 && !supOpen) list.classList.remove("hide");
     applyLayers(null); panel.classList.remove("show");
     OPS.forEach(p => p.tagEl && p.tagEl.classList.remove("sel")); $$(".vf-item").forEach(i => i.classList.remove("sel"));
-    flyTo(new THREE.Vector3(-92, 60, 80), new THREE.Vector3(2, 5, 2));
+    flyTo(homePos(), HOME_T.clone());
+  }
+  // Home view: same angle as always (front-left, above). Landscape screens keep the original
+  // distance; a portrait phone backs off until the whole footprint fits across the screen.
+  function homePos() {
+    const { w, h } = size();
+    if (h <= w) return HOME_T.clone().add(HOME_DIR.clone().multiplyScalar(HOME_D));
+    // portrait: step back until every footprint corner (ground and eave height) and every side
+    // label is inside the screen
+    const cam = new THREE.PerspectiveCamera(camera.fov, w / h, 0.1, 2000), v = new THREE.Vector3();
+    for (let D = HOME_D; D < 400; D += 3) {
+      cam.position.copy(HOME_T).add(HOME_DIR.clone().multiplyScalar(D)); cam.lookAt(HOME_T); cam.updateMatrixWorld(); cam.updateProjectionMatrix();
+      if (HOME_PTS.every(p => { v.copy(p).project(cam); return Math.abs(v.x) <= 0.94 && Math.abs(v.y) <= 0.9; })) return cam.position.clone();
+    }
+    return HOME_T.clone().add(HOME_DIR.clone().multiplyScalar(400));
   }
   const srcLabel = { mfr: "mfr R/O on order", calc: "calc · inside bucks", rule: "rule · unit + ½\"", order: "on order", quote: "on order", plan: "plan size" };
   function sizeRow(k, label, sz, src, off) {
@@ -781,6 +844,7 @@ export async function mountVerify(root, opts = {}) {
       if (wide) list.classList.toggle("hide", !opening); else list.classList.toggle("show", opening);
     }
     else if (a === "gohome") goHome();
+    else if (a === "sun") { if (opts.onSunMode) opts.onSunMode(themeName !== "paper", { select: selected && !walking ? selected.id : null, walk: walking ? walkState.i : null, tab }); }
     else if (a === "home") { roofGroup.visible = true; $('[data-vf="roof"]').classList.add("on"); overview(); }
     else if (a === "top") { roofGroup.visible = false; $('[data-vf="roof"]').classList.remove("on"); flyTo(new THREE.Vector3(0, 165, 26), new THREE.Vector3(0, 0, 0)); }
     else if (a === "roof") { roofGroup.visible = !roofGroup.visible; b.classList.toggle("on", roofGroup.visible); }
@@ -1022,7 +1086,9 @@ export async function mountVerify(root, opts = {}) {
   }
   const ro = new ResizeObserver(resize); ro.observe(stage); disposers.push(() => ro.disconnect());
   resize();
-  camera.position.set(-92, 60, 80); controls.target.set(2, 5, 2);
+  // phones: tags start off (they crowd a small screen); the Tags toggle in More turns them on
+  if (size().w <= 820) { showTags = false; $('[data-vf="tags"]').classList.remove("on"); }
+  camera.position.copy(homePos()); controls.target.copy(HOME_T);
   applyLayers(null); decorate();
   const tmp = new THREE.Vector3(), tmp2 = new THREE.Vector3(), occl = new THREE.Raycaster(); let frame = 0;
   renderer.setAnimationLoop(now => {
@@ -1033,7 +1099,7 @@ export async function mountVerify(root, opts = {}) {
       if (!o.tagObj) continue;
       o.g.getWorldPosition(tmp); const facing = camera.position.clone().sub(tmp).dot(o.n) > 0;
       if (frame % 12 === 0 && facing && !selected) { o.tagObj.getWorldPosition(tmp2); const dir = tmp2.clone().sub(camera.position), dist = dir.length(); occl.set(camera.position, dir.normalize()); occl.far = dist - .6; o.occluded = occl.intersectObjects(roofGroup.visible ? [wallGroup, roofGroup] : [wallGroup], true).length > 0; }
-      o.tagObj.visible = facing && showTags && !selected && !o.occluded;
+      o.tagObj.visible = facing && (showTags || (supOpen && o.tagEl.classList.contains("sup"))) && !selected && !o.occluded;
     }
     elevLabels.forEach(l => l.visible = !selected);
     renderer.render(scene, camera); labelR.render(scene, camera);
@@ -1043,6 +1109,13 @@ export async function mountVerify(root, opts = {}) {
   if (opts.initialTab === "order") setTab("order");
   renderSup();
   if (opts.initialView === "supplier") toggleSup(true);
+  // reopened after switching Sun mode: put the user back where they were
+  if (opts.resume) {
+    const r = opts.resume;
+    if (r.tab === "order") setTab("order");
+    else if (r.walk != null) startWalk(r.walk);
+    else if (r.select) { const o = OPS.find(x => x.id === r.select); if (o) select(o); }
+  }
 
   return {
     job, walkOrder: () => walkOrder.map(o => o.id), startWalk,
