@@ -273,7 +273,9 @@ export async function mountVerify(root, opts = {}) {
   });
   const ground = new THREE.Mesh(new THREE.PlaneGeometry(1400, 1400), groundMat);
   ground.rotation.x = -Math.PI / 2; ground.position.y = -0.47; scene.add(ground);
-  const shadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.ShadowMaterial({ opacity: TH.shadow }));
+  // depth nudge: the shadow layer sits only 0.03 ft above the ground, so without it phones
+  // can't tell which is on top and the shadows flicker as the view moves
+  const shadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.ShadowMaterial({ opacity: TH.shadow, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
   shadowCatcher.rotation.x = -Math.PI / 2; shadowCatcher.position.y = -0.44; shadowCatcher.receiveShadow = true; scene.add(shadowCatcher);
   const shapeFrom = (poly) => new THREE.Shape(poly.map(p => new THREE.Vector2(p[0] - CX, -(p[1] - CY))));
   const flat = (poly, color, y, depth = 0.05) => { const m = new THREE.Mesh(new THREE.ExtrudeGeometry(shapeFrom(poly), { depth, bevelEnabled: false }), new THREE.MeshStandardMaterial({ color, roughness: 1 })); m.rotation.x = -Math.PI / 2; m.position.y = y; m.receiveShadow = true; scene.add(m); return m; };
@@ -480,8 +482,8 @@ export async function mountVerify(root, opts = {}) {
       const pw = (uw - .24) / n; for (let i = 0; i < n; i++) { const cx = -uw / 2 + .12 + pw / 2 + i * pw, zz = z + (i % 2 ? .08 : -.04); ring(g, pw, uh - .2, cx, .06 + (uh - .2) / 2, zz, .12, F, F, .3); pane(g, pw - 2 * F, uh - .2 - F - .3, cx, .3 + (uh - .2 - F - .3) / 2 + .06, zz); }
     } else if (st.t === "ohgd") {
       const z = -.25, sec = 4, sh = uh / sec; g.add(bx(uw, uh, .15, 0, uh / 2, z, MAT.ohgd));
-      for (let i = 1; i < sec; i++) g.add(bx(uw, .05, .17, 0, i * sh, z, MAT.ohgdLine));
-      if (st.glass) { const nl = Math.round(uw / 2.2), pw = uw / nl; for (let i = 0; i < nl; i++) { const m = new THREE.Mesh(new THREE.PlaneGeometry(pw - .35, sh - .4), MAT.ohgdGlass); m.position.set(-uw / 2 + pw / 2 + i * pw, uh - sh / 2, z + .08); g.add(m); } }
+      for (let i = 1; i < sec; i++) g.add(bx(uw, .05, .21, 0, i * sh, z, MAT.ohgdLine));
+      if (st.glass) { const nl = Math.round(uw / 2.2), pw = uw / nl; for (let i = 0; i < nl; i++) g.add(bx(pw - .35, sh - .4, .08, -uw / 2 + pw / 2 + i * pw, uh - sh / 2, z + .07, MAT.ohgdGlass)); }
     }
     return g;
   }
@@ -1095,6 +1097,8 @@ export async function mountVerify(root, opts = {}) {
     if (tab !== "3d") return;
     for (const [k, t] of tweens) { const p = Math.min(1, (now - t.t0) / t.dur); t.fn(p); if (p >= 1) { tweens.delete(k); t.done && t.done(); } }
     controls.update(); frame++;
+    const near = Math.min(2, Math.max(.1, camera.position.distanceTo(controls.target) * .015));
+    if (Math.abs(near - camera.near) > .02) { camera.near = near; camera.updateProjectionMatrix(); }
     for (const o of OPS) {
       if (!o.tagObj) continue;
       o.g.getWorldPosition(tmp); const facing = camera.position.clone().sub(tmp).dot(o.n) > 0;
