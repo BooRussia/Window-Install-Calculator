@@ -607,7 +607,7 @@ export async function mountVerify(root, opts = {}) {
 
   function overview() {
     selected = null; Object.assign(L, { mo: true, ro: true, unit: true }); updateView();
-    if (size().w > 820) list.classList.remove("hide");
+    if (size().w > 820 && !supOpen) list.classList.remove("hide");
     applyLayers(null); panel.classList.remove("show");
     OPS.forEach(p => p.tagEl && p.tagEl.classList.remove("sel")); $$(".vf-item").forEach(i => i.classList.remove("sel"));
     flyTo(new THREE.Vector3(-92, 60, 80), new THREE.Vector3(2, 5, 2));
@@ -759,7 +759,11 @@ export async function mountVerify(root, opts = {}) {
   on(root, "click", e => {
     const b = e.target.closest("[data-vf]"); if (!b) return; const a = b.dataset.vf;
     if (a === "close") { if (opts.onClose) opts.onClose(); }
-    else if (a === "list") { if (size().w > 820) list.classList.toggle("hide"); else list.classList.toggle("show"); }
+    else if (a === "list") {
+      const wide = size().w > 820, opening = wide ? list.classList.contains("hide") : !list.classList.contains("show");
+      if (opening && supOpen) toggleSup(false, true);
+      if (wide) list.classList.toggle("hide", !opening); else list.classList.toggle("show", opening);
+    }
     else if (a === "home") { roofGroup.visible = true; $('[data-vf="roof"]').classList.add("on"); overview(); }
     else if (a === "top") { roofGroup.visible = false; $('[data-vf="roof"]').classList.remove("on"); flyTo(new THREE.Vector3(0, 165, 26), new THREE.Vector3(0, 0, 0)); }
     else if (a === "roof") { roofGroup.visible = !roofGroup.visible; b.classList.toggle("on", roofGroup.visible); }
@@ -884,9 +888,10 @@ export async function mountVerify(root, opts = {}) {
     supEl.classList.toggle("open", supExpanded);
     supEl.hidden = false;
   }
-  function toggleSup(force) {
+  function toggleSup(force, keepList) {
     supOpen = force === undefined ? !supOpen : force; supExpanded = true;
     if (supOpen) { if (size().w > 820) list.classList.add("hide"); else list.classList.remove("show"); }
+    else if (!keepList && size().w > 820 && !selected && !walking) list.classList.remove("hide");   // desktop: the list comes back where it was
     const btn = $('[data-vf="supplier"]'); if (btn) btn.classList.toggle("on", supOpen);
     renderSup();
   }
