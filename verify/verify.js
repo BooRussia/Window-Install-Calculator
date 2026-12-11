@@ -150,6 +150,7 @@ export async function mountVerify(root, opts = {}) {
       </div>
       <div class="vf-sp"></div>
       <span class="vf-sync" data-vf-sync hidden></span>
+      <button class="vf-homebtn" data-vf="gohome" aria-label="Back to overview" title="Back to overview"><svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 10 3.5l7 6"/><path d="M5 8.5V16.5h10V8.5"/></svg><span>Overview</span></button>
       <div class="vf-tools" data-vf-3dtools>
         ${opts.initialView === "supplier" ? "" : `<button class="vf-btn gold" data-vf="walk">Walk site</button>`}
         <button class="vf-btn${opts.initialView === "supplier" ? " gold" : ""}" data-vf="supplier"><span class="vf-lg">Supplier info</span><span class="vf-sm">Supplier</span><span class="vf-badge" data-sup-badge hidden></span></button>
@@ -779,6 +780,7 @@ export async function mountVerify(root, opts = {}) {
       if (opening && supOpen) toggleSup(false, true);
       if (wide) list.classList.toggle("hide", !opening); else list.classList.toggle("show", opening);
     }
+    else if (a === "gohome") goHome();
     else if (a === "home") { roofGroup.visible = true; $('[data-vf="roof"]').classList.add("on"); overview(); }
     else if (a === "top") { roofGroup.visible = false; $('[data-vf="roof"]').classList.remove("on"); flyTo(new THREE.Vector3(0, 165, 26), new THREE.Vector3(0, 0, 0)); }
     else if (a === "roof") { roofGroup.visible = !roofGroup.visible; b.classList.toggle("on", roofGroup.visible); }
@@ -917,6 +919,18 @@ export async function mountVerify(root, opts = {}) {
     if (b.dataset.sup === "toggle") { supExpanded = !supExpanded; renderSup(); }
     else if (b.dataset.sup === "close") toggleSup(false);
   });
+
+  // Phone "Overview" button: from any screen, close whatever is open and fly back to the
+  // whole house. A walk in progress ends (its position is kept, so Walk site → Resume).
+  function goHome() {
+    sheetEl.hidden = true; $(".vf-modal").hidden = true;
+    if (walking) { walking = false; root.querySelector(".vf").classList.remove("walking"); walkEl.hidden = true; }
+    if (supOpen) toggleSup(false, true);
+    list.classList.remove("show");
+    if (tab !== "3d") setTab("3d");
+    roofGroup.visible = true; $('[data-vf="roof"]').classList.add("on");
+    overview();
+  }
 
   function startWalk(i) {
     if (supOpen) toggleSup(false);
