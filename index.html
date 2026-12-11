@@ -27891,7 +27891,7 @@ function _verifyOwnerTransport(verifyId) {
     async send(id, rec) {
       const req = rec
         ? sb.from("verify_checks").upsert({ verify_id: verifyId, opening_id: id, status: rec.status || null, mode: rec.mode || null, note: rec.note || null,
-            measured_w: rec.w || null, measured_h: rec.h || null, updated_by: currentUser && currentUser.id, updated_at: new Date(rec.ts || Date.now()).toISOString() })
+            measured_w: rec.w || null, measured_h: rec.h || null, tags: rec.tags && rec.tags.length ? rec.tags : null, updated_by: currentUser && currentUser.id, updated_at: new Date(rec.ts || Date.now()).toISOString() })
         : sb.from("verify_checks").delete().eq("verify_id", verifyId).eq("opening_id", id);
       const { error } = await req;
       if (error) throw error;
@@ -27904,7 +27904,7 @@ function _verifyShareTransport(token) {
     async send(id, rec) {
       const ok = await _verifyRpc("verify_share_save", rec
         ? { p_token: token, p_opening: id, p_status: rec.status || null, p_mode: rec.mode || null, p_note: rec.note || null,
-            p_w: rec.w || null, p_h: rec.h || null, p_at: new Date(rec.ts || Date.now()).toISOString() }
+            p_w: rec.w || null, p_h: rec.h || null, p_at: new Date(rec.ts || Date.now()).toISOString(), p_tags: rec.tags && rec.tags.length ? rec.tags : null }
         : { p_token: token, p_opening: id, p_delete: true });
       if (ok !== true) throw new Error("link no longer works");
     },
@@ -27958,7 +27958,7 @@ function _verifyMakeStore(queueKey, results, transport) {
 }
 function _verifyRowsToResults(rows) {
   const results = {};
-  for (const c of rows || []) results[c.opening_id] = { status: c.status || undefined, mode: c.mode || undefined, note: c.note || "", w: c.measured_w || "", h: c.measured_h || "", ts: Date.parse(c.updated_at) || Date.now() };
+  for (const c of rows || []) results[c.opening_id] = { status: c.status || undefined, mode: c.mode || undefined, note: c.note || "", w: c.measured_w || "", h: c.measured_h || "", tags: c.tags || [], ts: Date.parse(c.updated_at) || Date.now() };
   return results;
 }
 const _verifyShareUrl = (token) => token ? location.origin + "/#/v/" + token : null;
@@ -28038,7 +28038,7 @@ async function openVerify(slug, view) {
     const { data: vj, error } = await sb.from("verify_jobs").select("id,slug,job_id,data").eq("slug", slug).eq("user_id", currentUser.id).maybeSingle();
     if (error) throw error;
     if (!vj) { _verifyMessage("No 3D model called <b>" + escHtml(slug) + "</b> on your account."); return; }
-    const { data: checks, error: cErr } = await sb.from("verify_checks").select("opening_id,status,mode,note,measured_w,measured_h,updated_at").eq("verify_id", vj.id);
+    const { data: checks, error: cErr } = await sb.from("verify_checks").select("opening_id,status,mode,note,measured_w,measured_h,tags,updated_at").eq("verify_id", vj.id);
     if (cErr) throw cErr;
     const store = _verifyMakeStore(vj.id, _verifyRowsToResults(checks), _verifyOwnerTransport(vj.id));
     const mod = await import("./verify/verify.js");

@@ -34,6 +34,10 @@ function parseIn(s) {
   const r = s.match(/^(\d+(?:\.\d+)?)?\s*-?\s*(?:(\d+)\/(\d+))?$/); if (!r || (!r[1] && !r[2])) return null;
   return ft * 12 + (r[1] ? +r[1] : 0) + (r[2] ? +r[2] / +r[3] : 0);
 }
+// ✗ reasons the crew taps on the site walk (stored as short codes in verify_checks.tags)
+const REASONS = [["not_built", "Not built yet"], ["too_small", "Too small"], ["too_big", "Too big"], ["wrong_height", "Wrong height"], ["wrong_spot", "Wrong location"], ["out_of_square", "Out of square"]];
+const REASON_LABEL = Object.fromEntries(REASONS);
+const BIG_STEPS = [0, .25, .5, .75, 1, 1.25, 1.5];   // "right, but bigger" choices, inches
 const TYPE_LABEL = { SH: "single hung", PIC: "picture (fixed)", FRENCH: "French door", DOOR: "swing door", MULTISLIDE: "multi-slide", OHGD: "overhead garage door" };
 
 /* ============================================================
@@ -146,6 +150,9 @@ export async function mountVerify(root, opts = {}) {
 
   /* ---------------- DOM shell ---------------- */
   const flagTotal = job.openings.reduce((n, o) => n + o.flagCount, 0);
+  // one colour per supplier, used for the top edge of each opening's frame and the colour key
+  const VENDOR_PAL = [0x3b82f6, 0xc084fc, 0xf472b6, 0x22d3ee, 0xfb923c, 0xe2e8f0];
+  const vendors = [...new Set(job.openings.filter(o => !o.byOthers && o.order && o.order.vendor).map(o => o.order.vendor))];
   root.innerHTML = `
   <div class="vf" data-vf-theme="${themeName}">
     <div class="vf-top">
@@ -168,6 +175,7 @@ export async function mountVerify(root, opts = {}) {
           ${opts.share ? `<button class="vf-btn" data-vf="share">Share</button>` : ""}
           <button class="vf-btn" data-vf="home">Overview</button>
           <button class="vf-btn" data-vf="top">Top view</button>
+          <button class="vf-btn" data-vf="unbox" title="Lay every wall flat on the ground">Unboxed</button>
           <button class="vf-btn on" data-vf="roof">Roof</button>
           <button class="vf-btn on" data-vf="tags">Tags</button>
           <button class="vf-btn" data-vf="rules">Rules</button>
@@ -184,9 +192,14 @@ export async function mountVerify(root, opts = {}) {
         <button data-l="mo"><i></i>Masonry</button><button data-l="ro"><i></i>Rough</button><button data-l="unit"><i></i>Unit</button>
       </div>
       <div class="vf-legend">
-        <span><i style="background:var(--vf-block)"></i>CMU block · masonry opening</span>
-        <span><i style="background:var(--vf-frame)"></i>Wood frame · rough opening</span>
-        <span><i class="dot err"></i>Plan ≠ order</span>
+        <button class="vf-keybtn" data-vf="key" aria-expanded="false">Color key <i>▴</i></button>
+        <div class="vf-key">
+          <div class="vf-keyframe"><svg viewBox="0 0 44 54" width="34" height="42" aria-hidden="true"><path d="M5 5h34" stroke="#3b82f6" stroke-width="4"/><path d="M5 5v44M39 5v44" stroke="#22c55e" stroke-width="4"/><path d="M5 49h34" stroke="#facc15" stroke-width="5"/></svg>
+            <div><b>Top</b> supplier · <b>Sides</b> plan vs order · <b>Bottom</b> site walk</div></div>
+          <div class="vf-keyrow"><b>Top</b>${vendors.map((v, i) => `<span><i style="background:${"#" + VENDOR_PAL[i % VENDOR_PAL.length].toString(16).padStart(6, "0")}"></i>${esc(v)}</span>`).join("")}</div>
+          <div class="vf-keyrow"><b>Sides</b><span><i style="background:#22c55e"></i>Matches plan</span><span><i style="background:#f59e0b"></i>Check</span><span><i style="background:#ef4444"></i>Plan ≠ order</span></div>
+          <div class="vf-keyrow"><b>Bottom</b><span><i style="background:#22c55e"></i>✓ Right</span><span><i style="background:#facc15"></i>✓ Bigger, buck out</span><span><i style="background:#ef4444"></i>✗ Not right</span><span><i class="none"></i>Not checked</span></div>
+        </div>
       </div>
       <div class="vf-hint">Drag to spin · pinch or scroll to zoom · tap an opening</div>
       <div class="vf-walk" hidden></div>
@@ -326,6 +339,8 @@ export async function mountVerify(root, opts = {}) {
 
   /* ---------------- walls ---------------- */
   const T_BLOCK = 8 / 12, T_FRAME = 6 / 12;
+  // height of the pitched roof over a plan point (0 = no pitched roof there)
+  const roofH = (x, y) => { let h = 0; for (const r of M.roofs) { if (x <= r.x0 || x >= r.x1 || y <= r.y0 || y >= r.y1) continue; let d = Math.min(y - r.y0, r.y1 - y); if (r.ends[0] === "hip") d = Math.min(d, x - r.x0); if (r.ends[1] === "hip") d = Math.min(d, r.x1 - x); h = Math.max(h, r.eave + d * r.pitch); } return h; };
   const elements = [];
   M.outline.forEach((p, i) => {
     const q = M.outline[(i + 1) % M.outline.length], et = M.edgeTypes[p[2]];
@@ -337,8 +352,14 @@ export async function mountVerify(root, opts = {}) {
   for (const el of elements) {
     const dx = el.b[0] - el.a[0], dy = el.b[1] - el.a[1]; el.L = Math.hypot(dx, dy);
     el.dir = new THREE.Vector3(dx / el.L, 0, dy / el.L);
-    const n = new THREE.Vector3(-el.dir.z, 0, el.dir.x), mx = (el.a[0] + el.b[0]) / 2, my = (el.a[1] + el.b[1]) / 2;
-    el.inward = pip([mx + n.x * .6, my + n.z * .6], POLY) ? n : n.clone().negate();
+    const n = new THREE.Vector3(-el.dir.z, 0, el.dir.x), at = f => [el.a[0] + dx * f, el.a[1] + dy * f];
+    // Which side is outside? Upper and interior walls (gables, dormer, clerestory): the side with
+    // the lower roof. A single footprint test got the garage gable backwards (the bump-out sits
+    // right under it) and walk-mode then looked at W19 from inside the house.
+    let vote = 0;
+    if (el.bottom > 1 || el.centered) for (const f of [.25, .5, .75]) { const [px, py] = at(f); vote += Math.sign(roofH(px + n.x * 1.5, py + n.z * 1.5) - roofH(px - n.x * 1.5, py - n.z * 1.5)); }
+    if (!vote) for (const f of [.2, .5, .8]) { const [px, py] = at(f); vote += (pip([px + n.x * .6, py + n.z * .6], POLY) ? 1 : 0) - (pip([px - n.x * .6, py - n.z * .6], POLY) ? 1 : 0); }
+    el.inward = vote >= 0 ? n : n.clone().negate();
     el.outward = el.inward.clone().negate();
     el.maxTop = Math.max(...el.top.map(t => t[1])); el.holes = [];
   }
@@ -383,7 +404,9 @@ export async function mountVerify(root, opts = {}) {
     const Z = new THREE.Vector3().crossVectors(el.dir, UP);
     if (el.centered) geo.translate(0, 0, -el.t / 2); else if (Z.dot(el.inward) < 0) geo.translate(0, 0, -el.t);
     const m4 = new THREE.Matrix4().makeBasis(el.dir, UP, Z); m4.setPosition(el.a[0] - CX, 0, el.a[1] - CY); geo.applyMatrix4(m4);
-    const mesh = new THREE.Mesh(geo, MAT[el.mat]); mesh.castShadow = mesh.receiveShadow = true; wallGroup.add(mesh);
+    const mesh = new THREE.Mesh(geo, MAT[el.mat]); mesh.castShadow = mesh.receiveShadow = true;
+    // each wall hangs off a pivot on its outside ground line so Unboxed can lay it flat
+    el.P = new THREE.Vector3(el.a[0] - CX, 0, el.a[1] - CY); const pv = new THREE.Group(); pv.position.copy(el.P); mesh.position.copy(el.P).negate(); pv.add(mesh); wallGroup.add(pv); el.wallPivot = pv;
   }
   // porch columns / flat porch roofs fade out when an opening is in focus so they never block the view
   const ghostMat = (m) => { const g = m.clone(); g.transparent = true; g.opacity = .14; g.depthWrite = false; return g; };
@@ -420,7 +443,7 @@ export async function mountVerify(root, opts = {}) {
     for (const x of [d.x0, d.x1]) { // cheek walls
       const s = new THREE.Shape([new THREE.Vector2(d.face, base), new THREE.Vector2(d.face, d.wallTop), new THREE.Vector2(yAt(d.wallTop), d.wallTop)]);
       const m = new THREE.Mesh(new THREE.ExtrudeGeometry(s, { depth: .4, bevelEnabled: false }), MAT.frame);
-      m.rotation.y = -Math.PI / 2; m.position.set(x - CX + (x === d.x0 ? .4 : 0), 0, -CY); m.castShadow = true; wallGroup.add(m);
+      m.rotation.y = -Math.PI / 2; m.position.set(x - CX + (x === d.x0 ? .4 : 0), 0, -CY); m.castShadow = true; m.userData.cheek = true; wallGroup.add(m);
     }
   }
   for (const f of (M.flatRoofs || [])) { const m = new THREE.Mesh(new THREE.BoxGeometry(f.x1 - f.x0, .5, f.y1 - f.y0), MAT.porch); m.position.copy(W((f.x0 + f.x1) / 2, (f.y0 + f.y1) / 2, f.h + .25)); m.castShadow = m.receiveShadow = true; m.userData.solid = m.material; m.userData.ghost = ghostMat(m.material); roofGroup.add(m); ghostables.push(m); }
@@ -449,7 +472,7 @@ export async function mountVerify(root, opts = {}) {
       mesh.matrixAutoUpdate = false;
       const pos = W(x, y, -0.4).add(n.clone().multiplyScalar(4));
       mesh.matrix.makeBasis(right, up, new THREE.Vector3(0, 1, 0)).setPosition(pos);
-      mesh.renderOrder = 2; scene.add(mesh); elevLabels.push(mesh);
+      mesh.renderOrder = 2; scene.add(mesh); elevLabels.push(mesh); mesh.userData.p0 = pos.clone(); mesh.userData.n = n;
       // Anton may still be loading: repaint once it's ready
       if (document.fonts && document.fonts.load) document.fonts.load("400 120px Anton").then(() => { const c2 = paint(t); tex.image = c2; tex.needsUpdate = true; mesh.geometry.dispose(); mesh.geometry = new THREE.PlaneGeometry(SIZE * c2.width / c2.height, SIZE); }).catch(() => {});
     }
@@ -488,13 +511,17 @@ export async function mountVerify(root, opts = {}) {
     return g;
   }
   const COL = { mo: 0xf26b1d, ro: 0xe3a51f, unit: 0x3b9bff };
+  const PLAN_COL = { ok: 0x22c55e, info: 0x22c55e, warn: 0xf59e0b, error: 0xef4444 };
+  const SITE_COL = { ok: 0x22c55e, big: 0xfacc15, bad: 0xef4444, none: themeName === "dark" ? 0x56627a : 0x9aa3b2 };
+  const vendorCol = o => o.order && o.order.vendor ? VENDOR_PAL[vendors.indexOf(o.order.vendor) % VENDOR_PAL.length] : 0x6b7280;
   const openGroup = new THREE.Group(); scene.add(openGroup);
   const hitboxes = [];
   for (const o of job.openings) {
     if (!o.el) continue;
     const el = o.el, n = el.outward, X = new THREE.Vector3().crossVectors(UP, n);
     const g = new THREE.Group(); g.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(X, UP, n));
-    g.position.copy(W(el.a[0] + el.dir.x * o.u, el.a[1] + el.dir.z * o.u, 0)); openGroup.add(g); o.n = n.clone();
+    if (!el.openPivot) { el.openPivot = new THREE.Group(); el.openPivot.position.copy(el.P); openGroup.add(el.openPivot); }
+    g.position.copy(W(el.a[0] + el.dir.x * o.u, el.a[1] + el.dir.z * o.u, 0)).sub(el.P); el.openPivot.add(g); o.n = n.clone();
     if (o.byOthers) { const u = makeUnit(o); u.position.y = o.s; g.add(u); continue; }
     o.g = g;
     const isDoor = o.kind !== "window", s = o.s;
@@ -507,9 +534,14 @@ export async function mountVerify(root, opts = {}) {
     const unR = { x0: -uw / 2, x1: uw / 2, y0: uy, y1: uy + uh };
     o.rects = { mo: moR, ro: roR, unit: unR }; const hole = moR || roR;
     const flagged = o.status === "error" || o.status === "warn";
-    const mkCol = o.status === "error" ? 0xef4444 : (o.struct === "block" ? 0xf26b1d : 0x22c55e);
-    const mk = segs([hole.x0, hole.y0, .03, hole.x1, hole.y0, .03, hole.x1, hole.y0, .03, hole.x1, hole.y1, .03, hole.x1, hole.y1, .03, hole.x0, hole.y1, .03, hole.x0, hole.y1, .03, hole.x0, hole.y0, .03], lmat(mkCol, 2));
-    mk.material.depthTest = true; g.add(mk); o.marker = mk;
+    // frame in three parts: top = supplier, sides = plan vs order, bottom (sill) = site walk
+    // drawn just outside the opening so it never sits on the dark window frame
+    const z3 = .03, e = .09, X0 = hole.x0 - e, X1 = hole.x1 + e, Y0 = hole.y0 - e, Y1 = hole.y1 + e;
+    const mkTop = segs([X0, Y1, z3, X1, Y1, z3], lmat(vendorCol(o), 5)),
+      mkSides = segs([X0, Y0, z3, X0, Y1, z3, X1, Y0, z3, X1, Y1, z3], lmat(PLAN_COL[o.status] || PLAN_COL.ok, 5)),
+      mkBot = segs([X0, Y0, z3, X1, Y0, z3], lmat(SITE_COL.none, 6));
+    o.marks = [mkTop, mkSides, mkBot]; o.markBot = mkBot;
+    for (const m of o.marks) { m.material.depthTest = true; g.add(m); }
     const hb = new THREE.Mesh(new THREE.PlaneGeometry(hole.x1 - hole.x0 + .4, hole.y1 - hole.y0 + .4), MAT.hit); hb.position.set(0, (hole.y0 + hole.y1) / 2, .06); hb.userData.o = o; g.add(hb); hitboxes.push(hb);
     // rough layer: PT bucks (block) or studs/header (frame)
     const lum = new THREE.Group(); g.add(lum); o.lum = lum;
@@ -585,8 +617,33 @@ export async function mountVerify(root, opts = {}) {
   const LBL = { mo: "Masonry", ro: "Rough", unit: "Unit" };
   const sizeOf = (o, k) => k === "unit" ? o.unit : o[k];
   function modeFor(o, want) { if (want === "mo" && !o.mo) return "ro"; if (want === "ro" && !o.ro) return o.mo ? "mo" : "unit"; return want; }
+  // "right, but bigger": how much over the target size, from the measured size saved with the ✓
+  function bigOf(o, r) {
+    if (!r || r.status !== "ok" || !(r.tags || []).includes("oversize")) return null;
+    const sz = sizeOf(o, r.mode || modeFor(o, walkState.mode)); if (!sz) return null;
+    const dw = Math.max(0, (parseIn(r.w) ?? sz[0]) - sz[0]), dh = Math.max(0, (parseIn(r.h) ?? sz[1]) - sz[1]);
+    return dw || dh ? { dw, dh } : null;
+  }
+  function bigText(o, b, short) {
+    const p = [];
+    if (b.dw) p.push(short ? `W +${frac(b.dw)}` : `W +${frac(b.dw)} → ${frac(b.dw / 2)} each side`);
+    if (b.dh) p.push(short ? `H +${frac(b.dh)}` : `H +${frac(b.dh)} → ${frac(b.dh)} ${o.kind === "window" ? "at the head or sill" : "at the head"}`);
+    return p.join(short ? ", " : " · ");
+  }
+  // ✗ reasons; results saved before reasons existed are read from their note ("not built", "not cut yet"…)
+  const NOTE_REASONS = [["not_built", /\bnot\s+(?:yet\s+)?(?:built|cut|framed|done|poured|there|installed|started)\b|\bno\s+(?:opening|framing)\b/i], ["too_small", /\btoo\s+small\b|\bundersized?\b/i], ["too_big", /\btoo\s+(?:big|large|wide|tall)\b|\boversized?\b/i]];
+  const reasonsOf = r => {
+    const t = (r && r.tags || []).filter(t => REASON_LABEL[t]);
+    if (t.length || !r || r.status !== "bad" || !r.note) return t;
+    return NOTE_REASONS.filter(([, re]) => re.test(r.note)).map(([k]) => k);
+  };
+  const siteKey = r => !r || !r.status ? "none" : r.status === "bad" ? "bad" : (r.tags || []).includes("oversize") ? "big" : "ok";
   function decorate() {
-    for (const o of OPS) { if (!o.tagEl) continue; const r = walkState.results[o.id]; o.tagEl.classList.toggle("w-ok", r?.status === "ok"); o.tagEl.classList.toggle("w-bad", r?.status === "bad"); }
+    for (const o of OPS) {
+      const r = walkState.results[o.id];
+      if (o.markBot) o.markBot.material.color.set(SITE_COL[siteKey(r)]);
+      if (!o.tagEl) continue; o.tagEl.classList.toggle("w-ok", r?.status === "ok"); o.tagEl.classList.toggle("w-bad", r?.status === "bad");
+    }
     root.querySelectorAll(".vf-item").forEach(b => { const r = walkState.results[b.dataset.id]; b.dataset.walk = r ? r.status : ""; });
     if (typeof renderSup === "function") renderSup();
   }
@@ -615,7 +672,7 @@ export async function mountVerify(root, opts = {}) {
         else { tweens.delete(o.id + k); grp.children.forEach(c => c.userData.home && c.position.copy(c.userData.home)); grp.visible = L[k]; }
       }
       for (const k of ["mo", "ro", "unit"]) if (o.dims[k]) setVis(o.dims[k], sel && L[k]);
-      o.marker.material.linewidth = sel && L.mo ? 4 : 2;
+      o.marks.forEach((m, j) => m.material.linewidth = (sel && L.mo ? 6 : 5) + (j === 2 ? 1 : 0));
     }
     for (const m of ghostables) m.material = selected ? m.userData.ghost : m.userData.solid;
     $$(".vf-layers button").forEach(b => { b.classList.toggle("on", L[b.dataset.l]); b.disabled = !!selected && ((b.dataset.l === "mo" && !selected.mo) || (b.dataset.l === "ro" && !selected.ro)); });
@@ -656,23 +713,94 @@ export async function mountVerify(root, opts = {}) {
     if (opts.onSelect) try { opts.onSelect(o.id); } catch (_) {}
   }
   function frameOpening(o) {
+    scene.updateMatrixWorld();
     const v = updateView(), r = o.rects.mo || o.rects.ro, cyL = (r.y0 + r.y1) / 2;
     const c = o.g.localToWorld(new THREE.Vector3(.75, cyL + .55, 0));
     const halfH = (r.y1 - r.y0) / 2 + 2.4, halfW = (r.x1 - r.x0) / 2 + 2.6, t = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
-    let D = Math.max(halfH * v.VH / (t * v.fh), halfW * v.VH / (t * v.fw)) * 1.04; D = Math.min(Math.max(D, 6), maxDistFor(o));
+    let D = Math.max(halfH * v.VH / (t * v.fh), halfW * v.VH / (t * v.fw)) * 1.04;
+    if (unboxed) {   // wall lies flat, outside face up: look down at it from its foot so it reads the right way round
+      D = Math.max(D, 6); flyTo(c.clone().add(new THREE.Vector3(0, D * .96, 0)).add(o.el.outward.clone().multiplyScalar(D * .28)), c); return;
+    }
+    D = Math.min(Math.max(D, 6), maxDistFor(o));
     const X = new THREE.Vector3().crossVectors(UP, o.n);
-    flyTo(c.clone().add(o.n.clone().multiplyScalar(D)).add(X.multiplyScalar(D * .18)).add(new THREE.Vector3(0, D * .08, 0)), c);
+    // try the usual three-quarter view first, then the other side, square on, and closer in,
+    // and take the first spot with a clear line of sight to the whole opening
+    const pts = [[0, 0], [-.35, -.35], [.35, -.35], [-.35, .35], [.35, .35]].map(([fx, fy]) => o.g.localToWorld(new THREE.Vector3((r.x0 + r.x1) / 2 + fx * (r.x1 - r.x0), cyL + fy * (r.y1 - r.y0), .3)));
+    let best = null, bestN = -1;
+    search: for (const k of [1, .8, .62, .45]) for (const side of [.18, -.18, 0, .4, -.4]) {
+      const d = D * k, p = c.clone().add(o.n.clone().multiplyScalar(d)).add(X.clone().multiplyScalar(d * side)).add(new THREE.Vector3(0, d * .08, 0));
+      const n = clearView(p, pts); if (n > bestN) { bestN = n; best = p; } if (n === pts.length) break search;
+    }
+    flyTo(best, c);
+  }
+  const sight = new THREE.Raycaster();
+  function clearView(from, pts) {
+    const blockers = roofGroup.visible ? [wallGroup, roofGroup] : [wallGroup]; let n = 0;
+    for (const p of pts) {
+      const d = p.clone().sub(from), L = d.length(); sight.set(from, d.normalize()); sight.far = L - .2;
+      if (!sight.intersectObjects(blockers, true).some(h => h.object.isMesh && !ghostables.includes(h.object))) n++;
+    }
+    return n;
   }
   // keep the camera outside the next wall it would back into (ray along outward normal)
   const probe = new THREE.Raycaster();
-  function maxDistFor(o) { const c = o.g.localToWorld(new THREE.Vector3(0, (o.rects.mo || o.rects.ro).y0 + 3, .2)); probe.set(c, o.n); probe.far = 80; const h = probe.intersectObject(wallGroup, true)[0]; return h ? Math.max(6, h.distance - 1.5) : 70; }
+  function maxDistFor(o) { if (unboxed) return 70; const c = o.g.localToWorld(new THREE.Vector3(0, (o.rects.mo || o.rects.ro).y0 + 3, .2)); probe.set(c, o.n); probe.far = 80; const h = probe.intersectObject(wallGroup, true)[0]; return h ? Math.max(6, h.distance - 1.5) : 70; }
 
+  /* ---------------- UNBOXED: every wall knocked flat on the ground, outside face up ----------------
+     Each wall swings down and slides out past its own foot line, so it lies outside the house
+     with its foot farthest out: standing outside looking in, it reads the same way round as the
+     real wall (left stays left). Openings ride on the same pivot as their wall. */
+  let unboxed = false, foldK = 0;
+  {
+    const lineTop = new Map(), key = el => Math.abs(el.dir.x) > .9 ? "h" + el.a[1].toFixed(1) : "v" + el.a[0].toFixed(1);
+    for (const el of elements) lineTop.set(key(el), Math.max(lineTop.get(key(el)) || 0, el.maxTop));
+    elements.forEach((el, i) => {
+      el.foldQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3().crossVectors(UP, el.inward).normalize(), Math.PI / 2);
+      el.foldOff = el.outward.clone().multiplyScalar(lineTop.get(key(el)) + 1.5).add(new THREE.Vector3(0, el.t + .03 + (i % 6) * .03, 0));
+    });
+  }
+  const Q0 = new THREE.Quaternion(), UNBOX_LABEL = 30;
+  function setFold(k) {
+    foldK = k;
+    for (const el of elements) for (const pv of [el.wallPivot, el.openPivot]) { if (!pv) continue; pv.quaternion.slerpQuaternions(Q0, el.foldQ, k); pv.position.copy(el.P).addScaledVector(el.foldOff, k); }
+    for (const l of elevLabels) if (l.userData.p0) { l.matrix.setPosition(l.userData.p0.clone().addScaledVector(l.userData.n, UNBOX_LABEL * k)); l.matrixWorldNeedsUpdate = true; }
+  }
+  let unboxCache = null;
+  function unboxView() {
+    if (!unboxCache) {
+      const k = foldK; setFold(1); scene.updateMatrixWorld(); const box = new THREE.Box3().setFromObject(wallGroup); setFold(k); scene.updateMatrixWorld();
+      unboxCache = { box, target: box.getCenter(new THREE.Vector3()).setY(0) };
+    }
+    const { box, target } = unboxCache, pts = [];
+    for (const x of [box.min.x, box.max.x]) for (const z of [box.min.z, box.max.z]) pts.push(new THREE.Vector3(x, 0, z));
+    const dir = new THREE.Vector3(HOME_DIR.x * .35, 1, HOME_DIR.z * .35).normalize();
+    return { pos: fitPos(target, dir, pts, 40), target: target.clone() };
+  }
+  function setUnboxed(v) {
+    if (v === unboxed) return;
+    unboxed = v; const btn = $('[data-vf="unbox"]'); if (btn) btn.classList.toggle("on", v);
+    root.querySelector(".vf").classList.toggle("unboxed", v);
+    const from = foldK, to = v ? 1 : 0;
+    const extras = () => { wallGroup.children.forEach(c => { if (c.userData.cheek) c.visible = !unboxed; }); for (const m of ghostables) if (!roofGroup.children.includes(m)) m.visible = !unboxed; };
+    if (v) { roofGroup.visible = false; $('[data-vf="roof"]').classList.remove("on"); extras(); }
+    tween("fold", 950, k => setFold(from + (to - from) * ease.io(k)), () => { if (!unboxed) { roofGroup.visible = true; $('[data-vf="roof"]').classList.add("on"); extras(); } });
+    if (selected) frameOpening(selected); else { const u = v ? unboxView() : { pos: homePos(), target: HOME_T.clone() }; flyTo(u.pos, u.target, 950); }
+  }
+  // step back along dir from T until every point is on screen
+  function fitPos(T, dir, pts, D0) {
+    const { w, h } = size(), cam = new THREE.PerspectiveCamera(camera.fov, w / h, 0.1, 3000), v = new THREE.Vector3();
+    for (let D = D0; D < 900; D += 3) {
+      cam.position.copy(T).addScaledVector(dir, D); cam.lookAt(T); cam.updateMatrixWorld(); cam.updateProjectionMatrix();
+      if (pts.every(p => { v.copy(p).project(cam); return Math.abs(v.x) <= 0.94 && Math.abs(v.y) <= 0.9; })) return cam.position.clone();
+    }
+    return T.clone().addScaledVector(dir, 900);
+  }
   function overview() {
     selected = null; Object.assign(L, { mo: true, ro: true, unit: true }); updateView();
     if (size().w > 820 && !supOpen) list.classList.remove("hide");
     applyLayers(null); panel.classList.remove("show");
     OPS.forEach(p => p.tagEl && p.tagEl.classList.remove("sel")); $$(".vf-item").forEach(i => i.classList.remove("sel"));
-    flyTo(homePos(), HOME_T.clone());
+    if (unboxed) { const u = unboxView(); flyTo(u.pos, u.target); } else flyTo(homePos(), HOME_T.clone());
   }
   // Home view: same angle as always (front-left, above). Landscape screens keep the original
   // distance; a portrait phone backs off until the whole footprint fits across the screen.
@@ -743,8 +871,9 @@ export async function mountVerify(root, opts = {}) {
   function walkPanelHTML(o) {
     const r = walkState.results[o.id]?.status ? walkState.results[o.id] : null;
     return `<div class="vf-wpanel ${r ? r.status : ""}">
-      <div class="h">Site verification${r ? ` · <b>${r.status === "ok" ? "✓ Verified" : "✗ Not right"}</b> <span>${new Date(r.ts).toLocaleDateString()} · ${LBL[r.mode] || ""}</span>` : " · not checked yet"}</div>
-      ${r && r.status === "bad" ? `<textarea class="wnote" rows="2" placeholder="What's wrong?">${esc(r.note || "")}</textarea>${r.w || r.h ? `<div class="vf-mute">Measured: ${esc(r.w || "—")} × ${esc(r.h || "—")}</div>` : ""}` : ""}
+      <div class="h">Site verification${r ? ` · <b>${r.status === "ok" ? (bigOf(o, r) ? "✓ Right, but bigger" : "✓ Verified") : "✗ Not right"}</b> <span>${new Date(r.ts).toLocaleDateString()} · ${LBL[r.mode] || ""}</span>` : " · not checked yet"}</div>
+      ${r && bigOf(o, r) ? `<div class="vf-bigout">Add bucking: ${bigText(o, bigOf(o, r))}</div>${r.note ? `<div class="vf-mute">${esc(r.note)}</div>` : ""}` : ""}
+      ${r && r.status === "bad" ? `<div class="vf-reasons sm">${REASONS.map(([k, l]) => `<button data-preason="${k}" class="${reasonsOf(r).includes(k) ? "on" : ""}">${l}</button>`).join("")}</div><textarea class="wnote" rows="2" placeholder="Note">${esc(r.note || "")}</textarea>${r.w || r.h ? `<div class="vf-mute">Measured: ${esc(r.w || "—")} × ${esc(r.h || "—")}</div>` : ""}` : ""}
       <div class="vf-wpbtns"><button data-wp="ok" class="ok">✓ Right</button><button data-wp="bad" class="bad">✗ Not right</button>${r ? `<button data-wp="clear">Clear</button>` : ""}</div>
     </div>`;
   }
@@ -752,12 +881,16 @@ export async function mountVerify(root, opts = {}) {
     panel.querySelectorAll("[data-wp]").forEach(b => b.onclick = () => {
       const a = b.dataset.wp, prev = walkState.results[o.id] || {};
       if (a === "clear") { if (prev.w || prev.h) walkState.results[o.id] = { w: prev.w, h: prev.h, ts: Date.now() }; else delete walkState.results[o.id]; }
-      else walkState.results[o.id] = { ...prev, status: a, mode: prev.mode || walkState.mode, ts: Date.now(), note: a === "ok" ? "" : (prev.note || "") };
+      else walkState.results[o.id] = { ...prev, status: a, mode: prev.mode || walkState.mode, ts: Date.now(), note: a === "ok" ? "" : (prev.note || ""), tags: a === "ok" ? [] : reasonsOf(prev), ...(a === "ok" && (prev.tags || []).includes("oversize") ? { w: "", h: "" } : {}) };
       persist(o.id); decorate(); renderPanel(o); applyLayers(null);
       if (a === "bad") { const t = panel.querySelector(".wnote"); if (t) t.focus(); }
     });
     const t = panel.querySelector(".wnote");
     if (t) t.oninput = () => { walkState.results[o.id].note = t.value; persist(o.id, 700); };
+    panel.querySelectorAll("[data-preason]").forEach(b => b.onclick = () => {
+      const r = walkState.results[o.id], k = b.dataset.preason, tags = new Set(reasonsOf(r));
+      if (tags.has(k)) tags.delete(k); else tags.add(k); r.tags = [...tags]; b.classList.toggle("on", tags.has(k)); persist(o.id); decorate();
+    });
   }
 
   /* ---------------- list ---------------- */
@@ -774,7 +907,7 @@ export async function mountVerify(root, opts = {}) {
   let orderFilter = "all";
   function fieldStatus(o) {
     const wr = walkState.results[o.id];
-    if (wr?.status) return wr.status === "ok" ? `<span class="vf-chip ok">site ✓</span>` : `<span class="vf-chip error" title="${esc(wr.note || "")}">site ✗</span>`;
+    if (wr?.status) { const b = bigOf(o, wr); return wr.status === "ok" ? `<span class="vf-chip ${b ? "big" : "ok"}" title="${b ? esc("Add bucking: " + bigText(o, b)) : ""}">site ✓${b ? " bigger" : ""}</span>` : `<span class="vf-chip error" title="${esc(wr.note || "")}">site ✗${reasonsOf(wr).length ? " " + esc(REASON_LABEL[reasonsOf(wr)[0]].toLowerCase()) : ""}</span>`; }
     const saved = wr || {};
     const target = o.struct === "block" ? o.mo : o.ro; const ds = [[saved.w, target[0]], [saved.h, target[1]]].map(([v, t]) => { const m = parseIn(v); return m == null ? null : Math.abs(m - t); }).filter(d => d != null);
     if (!ds.length) return ""; const worst = Math.max(...ds);
@@ -847,7 +980,8 @@ export async function mountVerify(root, opts = {}) {
     }
     else if (a === "gohome") goHome();
     else if (a === "sun") { if (opts.onSunMode) opts.onSunMode(themeName !== "paper", { select: selected && !walking ? selected.id : null, walk: walking ? walkState.i : null, tab }); }
-    else if (a === "home") { roofGroup.visible = true; $('[data-vf="roof"]').classList.add("on"); overview(); }
+    else if (a === "home") { if (!unboxed) { roofGroup.visible = true; $('[data-vf="roof"]').classList.add("on"); } overview(); }
+    else if (a === "unbox") setUnboxed(!unboxed);
     else if (a === "top") { roofGroup.visible = false; $('[data-vf="roof"]').classList.remove("on"); flyTo(new THREE.Vector3(0, 165, 26), new THREE.Vector3(0, 0, 0)); }
     else if (a === "roof") { roofGroup.visible = !roofGroup.visible; b.classList.toggle("on", roofGroup.visible); }
     else if (a === "tags") { showTags = !showTags; b.classList.toggle("on", showTags); }
@@ -856,16 +990,31 @@ export async function mountVerify(root, opts = {}) {
     else if (a === "share") openShareSheet();
     else if (a === "supplier") toggleSup();
     else if (a === "closeRules") $(".vf-modal").hidden = true;
+    else if (a === "key") { const lg = $(".vf-legend"), op = !lg.classList.contains("open"); lg.classList.toggle("open", op); b.setAttribute("aria-expanded", String(op)); }
   });
   on($(".vf-modal"), "click", e => { if (e.target.classList.contains("vf-modal")) e.target.hidden = true; });
 
   /* ---------------- WALK THE SITE ---------------- */
   const walkEl = $(".vf-walk"), sheetEl = $(".vf-sheet");
   function counts() { let ok = 0, bad = 0; for (const o of walkOrder) { const r = walkState.results[o.id]; if (r?.status === "ok") ok++; else if (r?.status === "bad") bad++; } return { ok, bad, left: walkOrder.length - ok - bad }; }
+  // ✗ openings grouped by the first reason picked (in REASONS order), "Other" last
+  function badGroups() {
+    const g = new Map();
+    for (const o of walkOrder) {
+      const r = walkState.results[o.id]; if (r?.status !== "bad") continue;
+      const k = REASONS.map(x => x[0]).find(t => reasonsOf(r).includes(t)) || "other";
+      if (!g.has(k)) g.set(k, []); g.get(k).push(o);
+    }
+    return [...REASONS.map(x => x[0]), "other"].filter(k => g.has(k)).map(k => [k, k === "other" ? "Other" : REASON_LABEL[k], g.get(k)]);
+  }
   function issuesHTML() {
-    const bad = walkOrder.filter(o => walkState.results[o.id]?.status === "bad");
-    if (!bad.length) return "";
-    return `<div class="vf-issues"><div class="h">Marked not right (${bad.length})</div>${bad.map(o => { const r = walkState.results[o.id]; return `<button data-issue="${esc(o.id)}"><b class="vf-tag sm error">${esc(o.id)}</b><span><b>${esc(o.name)}</b><small>${esc(r.note || "No note")}${r.w || r.h ? ` · measured ${esc(r.w || "—")} × ${esc(r.h || "—")}` : ""}</small></span><i>›</i></button>`; }).join("")}</div>`;
+    const groups = badGroups(), big = walkOrder.filter(o => bigOf(o, walkState.results[o.id]));
+    if (!groups.length && !big.length) return "";
+    const item = (o, cls, sub) => `<button data-issue="${esc(o.id)}"><b class="vf-tag sm ${cls}">${esc(o.id)}</b><span><b>${esc(o.name)}</b><small>${sub}</small></span><i>›</i></button>`;
+    return `<div class="vf-issues">
+      ${groups.map(([, label, list]) => `<div class="h">✗ ${esc(label)} (${list.length})</div>${list.map(o => { const r = walkState.results[o.id], more = reasonsOf(r).slice(1).map(t => REASON_LABEL[t]); return item(o, "error", `${esc([...more, r.note].filter(Boolean).join(" · ") || o.room || "")}${r.w || r.h ? ` · measured ${esc(r.w || "—")} × ${esc(r.h || "—")}` : ""}`); }).join("")}`).join("")}
+      ${big.length ? `<div class="h big">✓ Right, but bigger · add bucking (${big.length})</div>${big.map(o => item(o, "ok", esc(bigText(o, bigOf(o, walkState.results[o.id]))))).join("")}` : ""}
+    </div>`;
   }
   function openWalkSheet(complete) {
     const c = counts(), started = c.ok + c.bad > 0, resumeAt = Math.min(walkState.i, walkOrder.length - 1);
@@ -946,14 +1095,15 @@ export async function mountVerify(root, opts = {}) {
       }
       else if (f.code === "NOT_ORDERED") out.push(`<b>Not on any order</b>`);
     }
-    const r = walkState.results[o.id];
-    if (r && r.status === "bad") {
-      const m = r.w || r.h ? ` · measured <b>${esc(r.w || "—")} × ${esc(r.h || "—")}</b>` : "";
-      out.push(`<span class="site">Site walk ✗</span> ${esc(r.note || "No note")}${m}${r.mode ? ` <span class="d">(${LBL[r.mode] || r.mode})</span>` : ""}`);
-    }
     return out;
   }
-  function supItems() { return walkOrder.concat(OPS.filter(o => !walkOrder.includes(o))).map(o => ({ o, why: supReasons(o) })).filter(x => x.why.length); }
+  function siteLine(o) {
+    const r = walkState.results[o.id], more = reasonsOf(r).slice(1).map(t => REASON_LABEL[t]);
+    const m = r.w || r.h ? ` · measured <b>${esc(r.w || "—")} × ${esc(r.h || "—")}</b>` : "";
+    return `${esc([...more, r.note].filter(Boolean).join(" · ") || "No note")}${m}${r.mode ? ` <span class="d">(${LBL[r.mode] || r.mode})</span>` : ""}`;
+  }
+  const ALL_OPS = () => walkOrder.concat(OPS.filter(o => !walkOrder.includes(o)));
+  function supItems() { return ALL_OPS().map(o => ({ o, why: supReasons(o), bad: walkState.results[o.id]?.status === "bad" })).filter(x => x.why.length || x.bad); }
   function renderSup() {
     const items = supItems(), ids = new Set(items.map(x => x.o.id));
     const badge = $("[data-sup-badge]"); if (badge) { badge.hidden = !items.length; badge.textContent = items.length; }
@@ -961,11 +1111,14 @@ export async function mountVerify(root, opts = {}) {
     root.querySelector(".vf").classList.toggle("sup-on", supOpen);
     if (!supOpen) { supEl.hidden = true; return; }
     const groups = new Map();
-    for (const it of items) { const v = it.o.order ? it.o.order.vendor : "Not on an order"; if (!groups.has(v)) groups.set(v, []); groups.get(v).push(it); }
+    for (const it of items) { if (!it.why.length) continue; const v = it.o.order ? it.o.order.vendor : "Not on an order"; if (!groups.has(v)) groups.set(v, []); groups.get(v).push(it); }
+    const site = badGroups(), vendorOf = o => o.order ? esc(o.order.vendor) : "";
+    const supBtn = (o, lines, cls = "error") => `<button class="vf-sup-item${selected === o ? " sel" : ""}" data-sup-id="${esc(o.id)}"><b class="vf-tag sm ${cls}">${esc(o.id)}</b><span><strong>${esc(o.room || o.name)}</strong>${lines}</span><i>›</i></button>`;
     supEl.innerHTML = `<button class="vf-sup-head" data-sup="toggle" aria-expanded="${supExpanded}"><b>Supplier info</b><span>${items.length ? `${items.length} to review` : "Nothing to review"}</span><i>▾</i></button>
       <div class="vf-sup-body">
         <p class="vf-mute">${items.length ? "Where the plan and the order don't match, plus anything marked wrong on the site walk. Tap one to go to it." : "The plan and the orders match, and nothing was marked wrong on the site walk."}</p>
-        ${[...groups].map(([v, list]) => `<h4>${esc(v)} <span>${list.length}</span></h4>${list.map(({ o, why }) => `<button class="vf-sup-item${selected === o ? " sel" : ""}" data-sup-id="${esc(o.id)}"><b class="vf-tag sm error">${esc(o.id)}</b><span><strong>${esc(o.room || o.name)}</strong>${o.order && o.order.quote ? `<small>Quote ${esc(o.order.quote)}${o.order.line ? ` · line ${esc(o.order.line)}` : ""}</small>` : ""}${why.map(w => `<em>${w}</em>`).join("")}</span><i>›</i></button>`).join("")}`).join("")}
+        ${site.length ? `<div class="vf-sup-sec">Site walk</div>${site.map(([, label, list]) => `<h4>✗ ${esc(label)} <span>${list.length}</span></h4>${list.map(o => supBtn(o, `${vendorOf(o) ? `<small>${vendorOf(o)}${o.order.quote ? ` · quote ${esc(o.order.quote)}` : ""}</small>` : ""}<em>${siteLine(o)}</em>`)).join("")}`).join("")}` : ""}
+        ${groups.size ? `${site.length ? `<div class="vf-sup-sec">Plan vs order</div>` : ""}${[...groups].map(([v, list]) => `<h4>${esc(v)} <span>${list.length}</span></h4>${list.map(({ o, why }) => supBtn(o, `${o.order && o.order.quote ? `<small>Quote ${esc(o.order.quote)}${o.order.line ? ` · line ${esc(o.order.line)}` : ""}</small>` : ""}${why.map(w => `<em>${w}</em>`).join("")}`)).join("")}`).join("")}` : ""}
         <div class="vf-sup-foot"><button data-sup="close">Close</button></div>
       </div>`;
     supEl.classList.toggle("open", supExpanded);
@@ -994,12 +1147,13 @@ export async function mountVerify(root, opts = {}) {
     if (supOpen) toggleSup(false, true);
     list.classList.remove("show");
     if (tab !== "3d") setTab("3d");
-    roofGroup.visible = true; $('[data-vf="roof"]').classList.add("on");
+    if (!unboxed) { roofGroup.visible = true; $('[data-vf="roof"]').classList.add("on"); }
     overview();
   }
 
   function startWalk(i) {
     if (supOpen) toggleSup(false);
+    if (unboxed) { unboxed = false; root.querySelector(".vf").classList.remove("unboxed"); $('[data-vf="unbox"]').classList.remove("on"); tweens.delete("fold"); setFold(0); wallGroup.children.forEach(c => { if (c.userData.cheek) c.visible = true; }); for (const m of ghostables) m.visible = true; scene.updateMatrixWorld(); }
     sheetEl.hidden = true; walking = true; root.querySelector(".vf").classList.add("walking");
     panel.classList.remove("show"); list.classList.add("hide"); list.classList.remove("show");
     roofGroup.visible = true; $('[data-vf="roof"]').classList.add("on");
@@ -1034,7 +1188,8 @@ export async function mountVerify(root, opts = {}) {
       <div class="vf-wsize ${mode}"><div><small>${LBL[mode]} width</small><b>${frac(sz[0])}</b></div><div><small>${LBL[mode]} height</small><b>${frac(sz[1])}</b></div></div>
       <div class="vf-wsub">${swapped}${others}</div>
       ${flag ? `<div class="vf-wflag ${flag.sev}">⚠ ${esc(flag.msg)}</div>` : ""}
-      ${r ? `<div class="vf-wres ${r.status}">${r.status === "ok" ? "✓ Already verified" : "✗ Marked not right"}${r.note ? ": " + esc(r.note) : ""}</div>` : ""}
+      ${r ? `<div class="vf-wres ${r.status}">${r.status === "ok" ? (bigOf(o, r) ? `✓ Right, bigger: ${bigText(o, bigOf(o, r), true)}` : "✓ Already verified") : `✗ ${reasonsOf(r).map(t => REASON_LABEL[t]).join(", ") || "Marked not right"}`}${r.note ? ": " + esc(r.note) : ""}</div>` : ""}
+      ${mode !== "unit" ? `<button data-w="big" class="vf-wbig">✓ Right, but bigger…</button>` : ""}
       </div><div class="vf-wbar">
       <div class="vf-wbtns"><button data-w="prev" class="nav" aria-label="Previous opening">‹</button><button data-w="bad" class="bad" aria-label="Not right">✗</button><button data-w="ok" class="ok" aria-label="Right, next">✓</button><button data-w="next" class="nav" aria-label="Skip to next">›</button></div>
       <div class="vf-wfoot"><span>Clockwise · ${LBL[walkState.mode]}</span><button data-w="end">End walk</button></div></div>`;
@@ -1043,20 +1198,48 @@ export async function mountVerify(root, opts = {}) {
     const r = walkState.results[o.id] || {};
     walkEl.innerHTML = `<div class="vf-wcard note">
       <div class="vf-wtop"><span class="vf-tag error">${esc(o.id)}</span><div class="vf-wname"><b>✗ What's wrong?</b><small>${esc(o.name)} · should be ${LBL[modeFor(o, walkState.mode)]} ${pair(sizeOf(o, modeFor(o, walkState.mode)))}</small></div></div>
-      <textarea class="vf-wnote" rows="3" placeholder="e.g. M.O. 38 3/4 wide, head 1/2 low">${esc(r.note || "")}</textarea>
+      <div class="vf-reasons">${REASONS.map(([k, l]) => `<button data-reason="${k}" class="${reasonsOf(r).includes(k) ? "on" : ""}">${l}</button>`).join("")}</div>
+      <textarea class="vf-wnote" rows="2" placeholder="Note (optional), e.g. 2nd floor not framed yet">${esc(r.status === "bad" ? r.note || "" : "")}</textarea>
       <div class="vf-win"><input class="mw" inputmode="decimal" placeholder="Measured W (optional)" value="${esc(r.w || "")}"><input class="mh" inputmode="decimal" placeholder="Measured H" value="${esc(r.h || "")}"></div>
       <div class="vf-wbtns two"><button data-w="cancel" class="nav">Cancel</button><button data-w="savebad" class="bad">Save ✗ &amp; next ›</button></div></div>`;
     setTimeout(() => { const t = walkEl.querySelector("textarea"); if (t) t.focus(); }, 50);
     updateView();
   }
+  function renderBig(o) {
+    const r = walkState.results[o.id] || {}, mode = modeFor(o, walkState.mode), sz = sizeOf(o, mode), b = bigOf(o, r) || { dw: 0, dh: 0 };
+    const chips = (k, cur) => BIG_STEPS.map(v => `<button data-big-${k}="${v}" class="${Math.abs(cur - v) < 1e-6 ? "on" : ""}">${v ? "+" + frac(v) : "Same"}</button>`).join("");
+    walkEl.innerHTML = `<div class="vf-wcard note big">
+      <div class="vf-wtop"><span class="vf-tag ok">${esc(o.id)}</span><div class="vf-wname"><b>✓ Right, but bigger</b><small>${esc(o.name)} · ${LBL[mode]} should be ${pair(sz)}</small></div></div>
+      <div class="vf-bigrow"><small>Width bigger by</small><div class="vf-bigchips">${chips("w", b.dw)}</div></div>
+      <div class="vf-bigrow"><small>Height bigger by</small><div class="vf-bigchips">${chips("h", b.dh)}</div></div>
+      <div class="vf-bigout"></div>
+      <textarea class="vf-wnote" rows="1" placeholder="Note (optional)">${esc(r.status === "ok" ? r.note || "" : "")}</textarea>
+      <p class="vf-mute vf-bighint">More than 1½"? Go back and mark it ✗ Too big.</p>
+      <div class="vf-wbtns two"><button data-w="cancel" class="nav">Cancel</button><button data-w="savebig" class="ok">Save ✓ &amp; next ›</button></div></div>`;
+    const out = () => {
+      const dw = +walkEl.querySelector("[data-big-w].on")?.dataset.bigW || 0, dh = +walkEl.querySelector("[data-big-h].on")?.dataset.bigH || 0;
+      walkEl.querySelector(".vf-bigout").innerHTML = dw || dh ? `Add bucking: ${bigText(o, { dw, dh })}` : "Pick how much bigger it measured.";
+      walkEl.querySelector('[data-w="savebig"]').disabled = !(dw || dh);
+    };
+    walkEl.querySelectorAll("[data-big-w],[data-big-h]").forEach(btn => btn.onclick = () => { const k = btn.dataset.bigW !== undefined ? "w" : "h"; walkEl.querySelectorAll(`[data-big-${k}]`).forEach(x => x.classList.toggle("on", x === btn)); out(); });
+    out(); updateView();
+  }
   on(walkEl, "click", e => {
     const j = e.target.closest("[data-wj]"); if (j) { walkGo(+j.dataset.wj); return; }
+    const rb = e.target.closest("[data-reason]"); if (rb) { rb.classList.toggle("on"); return; }
     const b = e.target.closest("[data-w]"); if (!b) return;
     const a = b.dataset.w, i = walkState.i, o = walkOrder[i];
-    if (a === "ok") { const prev = walkState.results[o.id] || {}; walkState.results[o.id] = { status: "ok", mode: modeFor(o, walkState.mode), ts: Date.now(), w: prev.w, h: prev.h }; persist(o.id); decorate(); walkGo(i + 1); }
+    if (a === "ok") { const prev = walkState.results[o.id] || {}, big = (prev.tags || []).includes("oversize"); walkState.results[o.id] = { status: "ok", mode: modeFor(o, walkState.mode), ts: Date.now(), w: big ? "" : prev.w, h: big ? "" : prev.h, tags: [] }; persist(o.id); decorate(); walkGo(i + 1); }
     else if (a === "bad") renderNote(o);
+    else if (a === "big") renderBig(o);
+    else if (a === "savebig") {
+      const mode = modeFor(o, walkState.mode), sz = sizeOf(o, mode), dw = +walkEl.querySelector("[data-big-w].on")?.dataset.bigW || 0, dh = +walkEl.querySelector("[data-big-h].on")?.dataset.bigH || 0;
+      walkState.results[o.id] = { status: "ok", mode, ts: Date.now(), tags: ["oversize"], note: walkEl.querySelector("textarea").value.trim(), w: frac(sz[0] + dw).replace('"', ""), h: frac(sz[1] + dh).replace('"', "") };
+      persist(o.id); decorate(); walkGo(i + 1);
+    }
     else if (a === "savebad") {
-      walkState.results[o.id] = { status: "bad", mode: modeFor(o, walkState.mode), ts: Date.now(), note: walkEl.querySelector("textarea").value.trim(), w: walkEl.querySelector(".mw").value.trim() || walkState.results[o.id]?.w || "", h: walkEl.querySelector(".mh").value.trim() || walkState.results[o.id]?.h || "" };
+      const tags = [...walkEl.querySelectorAll("[data-reason].on")].map(x => x.dataset.reason);
+      walkState.results[o.id] = { status: "bad", mode: modeFor(o, walkState.mode), ts: Date.now(), tags, note: walkEl.querySelector("textarea").value.trim(), w: walkEl.querySelector(".mw").value.trim() || walkState.results[o.id]?.w || "", h: walkEl.querySelector(".mh").value.trim() || walkState.results[o.id]?.h || "" };
       persist(o.id); decorate(); walkGo(i + 1);
     }
     else if (a === "cancel") { renderWalk(o, i, modeFor(o, walkState.mode)); updateView(); }
@@ -1092,7 +1275,7 @@ export async function mountVerify(root, opts = {}) {
   if (size().w <= 820) { showTags = false; $('[data-vf="tags"]').classList.remove("on"); }
   camera.position.copy(homePos()); controls.target.copy(HOME_T);
   applyLayers(null); decorate();
-  const tmp = new THREE.Vector3(), tmp2 = new THREE.Vector3(), occl = new THREE.Raycaster(); let frame = 0;
+  const nWorld = new THREE.Vector3(), qWorld = new THREE.Quaternion(), tmp = new THREE.Vector3(), tmp2 = new THREE.Vector3(), occl = new THREE.Raycaster(); let frame = 0;
   renderer.setAnimationLoop(now => {
     if (tab !== "3d") return;
     for (const [k, t] of tweens) { const p = Math.min(1, (now - t.t0) / t.dur); t.fn(p); if (p >= 1) { tweens.delete(k); t.done && t.done(); } }
@@ -1101,7 +1284,7 @@ export async function mountVerify(root, opts = {}) {
     if (Math.abs(near - camera.near) > .02) { camera.near = near; camera.updateProjectionMatrix(); }
     for (const o of OPS) {
       if (!o.tagObj) continue;
-      o.g.getWorldPosition(tmp); const facing = camera.position.clone().sub(tmp).dot(o.n) > 0;
+      o.g.getWorldPosition(tmp); const facing = camera.position.clone().sub(tmp).dot(foldK ? nWorld.set(0, 0, 1).applyQuaternion(o.g.getWorldQuaternion(qWorld)) : o.n) > 0;
       if (frame % 12 === 0 && facing && !selected) { o.tagObj.getWorldPosition(tmp2); const dir = tmp2.clone().sub(camera.position), dist = dir.length(); occl.set(camera.position, dir.normalize()); occl.far = dist - .6; o.occluded = occl.intersectObjects(roofGroup.visible ? [wallGroup, roofGroup] : [wallGroup], true).length > 0; }
       o.tagObj.visible = facing && (showTags || (supOpen && o.tagEl.classList.contains("sup"))) && !selected && !o.occluded;
     }
