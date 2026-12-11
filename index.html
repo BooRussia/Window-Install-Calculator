@@ -10671,6 +10671,9 @@
   </div>
 </div>
 
+<!-- ============ VERIFY — 3D opening verifier (#/verify), module lazy-loaded from verify/verify.js ============ -->
+<div id="verifyScreen" class="fixed inset-0 z-[79] hidden" style="background:#020617;"></div>
+
 <!-- ============ LEARN — public window/door education ============ -->
 <div id="learnScreen" class="fixed inset-0 z-[79] hidden overflow-y-auto" style="background:#020617;">
   <nav class="lp-nav sticky top-0 z-30">
@@ -27122,6 +27125,7 @@ function renderJobDetails(job) {
         <button data-jd-doc="cost" class="jd-doc-btn">Cost Breakdown</button>
         <button data-jd-doc="materials" class="jd-doc-btn">Materials List</button>
         <button data-jd-doc="buck" class="jd-doc-btn"${job.buckList ? "" : " disabled"}>Buck Cut List</button>
+        <button type="button" data-verify-job="${escHtml(job.id)}" class="jd-doc-btn" title="3D model of every opening with masonry, rough and unit sizes, order-sheet sync and walk-the-site checks">3D Verify</button>
       </div>
       <p class="text-[10px] text-slate-600 mt-1.5">Generated from this job's saved numbers — download to send after the customer approves.</p>
     </div>
@@ -27758,6 +27762,178 @@ window.addEventListener("hashchange", handleLearnHashRoute);
 document.addEventListener("click", (e) => {
   const b = e.target.closest && e.target.closest("[data-learn-link]");
   if (b) { e.preventDefault(); openLearn(b.getAttribute("data-learn-link") || null); }
+}, false);
+
+/* ============================================================
+   VERIFY — #/verify[/<job-slug>][/order|/walk]
+   3D opening verifier: masonry / rough / unit sizes per opening,
+   order-sheet sync with plan-vs-order flags, walk-the-site checks.
+   verify/verify.js (+ Three.js from CDN) loads only when opened.
+   ============================================================ */
+const VERIFY_HASH = "#/verify";
+let _verifyApp = null, _verifySlug = null, _verifyOpening = false, _verifyCtx = null;
+function _verifyEnsureCss() {
+  if (document.getElementById("verifyCss")) return;
+  const l = document.createElement("link"); l.id = "verifyCss"; l.rel = "stylesheet"; l.href = "verify/verify.css"; document.head.appendChild(l);
+}
+// Full-screen message / picker inside the verify overlay (signed-out, not found, choose a model).
+function _verifyMessage(html) {
+  const s = document.getElementById("verifyScreen");
+  s.innerHTML = '<div style="position:absolute;inset:0;overflow:auto;display:grid;place-items:center;padding:24px;font:500 14px Inter,sans-serif;color:#cbd5e1;background:radial-gradient(120% 80% at 20% 0%,#16223f 0%,#020617 60%)">'
+    + '<div style="max-width:460px;width:100%;text-align:center">' + html
+    + '<div style="margin-top:18px"><button type="button" data-verify-close style="color:#C9A558;font-weight:700">‹ Back to Anchor</button></div></div></div>';
+}
+function _verifyShowScreen() {
+  const s = document.getElementById("verifyScreen");
+  try { closePfpMenu(); } catch (_) {}
+  const splash = document.getElementById("bootSplash"); if (splash) splash.classList.add("hidden");
+  s.classList.remove("hidden"); document.body.style.overflow = "hidden";
+  return s;
+}
+// Picker: the signed-in user's verify models, optionally offering to link one to an Anchor job.
+async function _verifyPicker(linkJobId) {
+  const { data, error } = await sb.from("verify_jobs").select("id,slug,job_id,updated_at,name:data->job->>name").order("updated_at", { ascending: false });
+  if (error) throw error;
+  const rows = (data || []).map(r => '<div style="display:flex;gap:8px;align-items:center;border:1px solid rgba(201,165,88,.25);border-radius:12px;padding:10px 12px;margin-top:8px;text-align:left">'
+    + '<div style="flex:1;min-width:0"><div style="font-weight:700;color:#e8ecf4">' + escHtml(r.name || r.slug) + '</div><div style="font-size:11.5px;color:#8b97ad">' + escHtml(r.slug) + (r.job_id ? " · linked to a job" : "") + '</div></div>'
+    + (linkJobId && r.job_id !== linkJobId ? '<button type="button" data-verify-linkjob="' + escHtml(r.id) + '" data-verify-jobid="' + escHtml(linkJobId) + '" style="font-size:12px;font-weight:700;color:#C9A558;border:1px solid rgba(201,165,88,.4);border-radius:9px;padding:6px 10px">Link to this job</button>' : "")
+    + '<button type="button" data-verify-link="' + escHtml(r.slug) + '" style="font-size:12px;font-weight:700;color:#0b1020;background:#C9A558;border-radius:9px;padding:6px 12px">Open</button></div>').join("");
+  _verifyMessage('<div style="font:400 22px Anton,Impact,sans-serif;letter-spacing:.06em;color:#C9A558">3D OPENING VERIFIER</div>'
+    + (linkJobId ? '<p style="margin-top:8px">This job doesn\'t have a 3D model linked yet.' + (rows ? " Link one of yours:" : "") + '</p>' : "")
+    + (rows || '<p style="margin-top:10px;color:#8b97ad">No 3D models on your account yet. Models are built from a floor plan plus the order sheets.</p>') );
+}
+async function openVerifyForJob(jobId) {
+  const s = _verifyShowScreen();
+  if (!sb || !currentUser) return openVerify(null);
+  s.innerHTML = '<div style="position:absolute;inset:0;display:grid;place-items:center;color:#C9A558;font:600 14px Inter,sans-serif">Loading…</div>';
+  try {
+    const { data, error } = await sb.from("verify_jobs").select("slug").eq("job_id", jobId).limit(1);
+    if (error) throw error;
+    if (data && data[0]) return openVerify(data[0].slug);
+    await _verifyPicker(jobId);
+  } catch (e) { console.error("[verify]", e); _verifyMessage("Couldn't load your 3D models. Check your connection and try again."); }
+}
+// Per-opening results ⇄ public.verify_checks. Every change is queued on this device first
+// (anchor_verify_pending_<id>) so a dead spot on site loses nothing; the queue drains on
+// each save, on reconnect and the next time the job is opened.
+function _verifyMakeStore(verifyId, results) {
+  const PK = "anchor_verify_pending_" + verifyId;
+  const readQ = () => { try { return JSON.parse(localStorage.getItem(PK)) || {}; } catch (_) { return {}; } };
+  const writeQ = (q) => { try { Object.keys(q).length ? localStorage.setItem(PK, JSON.stringify(q)) : localStorage.removeItem(PK); } catch (_) {} };
+  let statusCb = () => {}, flushing = null;
+  async function flush() {
+    if (flushing) return flushing;   // the running pass re-reads the queue until it's empty
+    flushing = (async () => {
+      for (;;) {
+        const q = readQ(), ids = Object.keys(q);
+        if (!ids.length) { statusCb("saved"); break; }
+        if (!navigator.onLine) { statusCb("offline"); break; }
+        statusCb("saving");
+        let failed = false;
+        for (const id of ids) {
+          const rec = q[id];
+          try {
+            const req = rec
+              ? sb.from("verify_checks").upsert({ verify_id: verifyId, opening_id: id, status: rec.status || null, mode: rec.mode || null, note: rec.note || null,
+                  measured_w: rec.w || null, measured_h: rec.h || null, updated_by: currentUser && currentUser.id, updated_at: new Date(rec.ts || Date.now()).toISOString() })
+              : sb.from("verify_checks").delete().eq("verify_id", verifyId).eq("opening_id", id);
+            const { error } = await req;
+            if (error) throw error;
+            const cur = readQ();   // only clear if nothing newer was queued meanwhile
+            if (JSON.stringify(cur[id]) === JSON.stringify(rec)) { delete cur[id]; writeQ(cur); }
+          } catch (e) { failed = true; console.warn("[verify] sync", id, e); }
+        }
+        if (failed) { statusCb(navigator.onLine ? "error" : "offline"); break; }
+      }
+    })();
+    try { await flushing; } finally { flushing = null; }
+  }
+  const pending = readQ();
+  for (const [id, rec] of Object.entries(pending)) { if (rec) results[id] = rec; else delete results[id]; }   // unsynced local edits win
+  const onOnline = () => flush();
+  window.addEventListener("online", onOnline);
+  return {
+    results,
+    save(id, rec) { const q = readQ(); q[id] = rec ? JSON.parse(JSON.stringify(rec)) : null; writeQ(q); flush(); },
+    async clearAll() {
+      writeQ({});
+      statusCb("saving");
+      const { error } = await sb.from("verify_checks").delete().eq("verify_id", verifyId);
+      statusCb(error ? "error" : "saved");
+    },
+    onStatus(cb) { statusCb = cb || (() => {}); if (Object.keys(pending).length) flush(); },
+    dispose() { window.removeEventListener("online", onOnline); },
+  };
+}
+async function openVerify(slug, view) {
+  const s = document.getElementById("verifyScreen");
+  if (!s || _verifyOpening) return;
+  slug = /^[a-z0-9-]{1,80}$/.test(slug || "") ? slug : null;
+  _verifyShowScreen();
+  const target = VERIFY_HASH + (slug ? "/" + slug + (view === "order" ? "/order" : "") : "");
+  if (window.location.hash !== target) { try { history.pushState({ verify: slug }, "", target); } catch (_) {} }
+  if (!sb || !currentUser) {
+    if (_verifyApp) { try { _verifyApp.destroy(); } catch (_) {} _verifyApp = null; _verifySlug = null; }
+    _verifyMessage('<div style="font:400 22px Anton,Impact,sans-serif;letter-spacing:.06em;color:#C9A558">3D OPENING VERIFIER</div><p style="margin-top:8px">Sign in to open your job models and walk-the-site results.</p><button type="button" onclick="closeVerify();openAuth(\'login\')" style="margin-top:14px;background:#C9A558;color:#0b1020;font-weight:700;border-radius:999px;padding:10px 22px">Sign in</button>');
+    return;
+  }
+  if (!slug) { try { await _verifyPicker(null); } catch (e) { _verifyMessage("Couldn't load your 3D models. Check your connection and try again."); } return; }
+  if (_verifyApp && _verifySlug === slug) { _verifyApp.setTab(view === "order" ? "order" : "3d"); return; }
+  if (_verifyApp) { try { _verifyApp.destroy(); } catch (_) {} _verifyApp = null; }
+  if (_verifyCtx && _verifyCtx.store) { try { _verifyCtx.store.dispose(); } catch (_) {} }
+  _verifyOpening = true; _verifyEnsureCss();
+  s.innerHTML = '<div style="position:absolute;inset:0;display:grid;place-items:center;color:#C9A558;font:600 14px Inter,sans-serif;letter-spacing:.05em">Loading 3D verifier…</div>';
+  try {
+    const { data: vj, error } = await sb.from("verify_jobs").select("id,slug,job_id,data").eq("slug", slug).maybeSingle();
+    if (error) throw error;
+    if (!vj) { _verifyMessage("No 3D model called <b>" + escHtml(slug) + "</b> on your account."); return; }
+    const { data: checks, error: cErr } = await sb.from("verify_checks").select("opening_id,status,mode,note,measured_w,measured_h,updated_at").eq("verify_id", vj.id);
+    if (cErr) throw cErr;
+    const results = {};
+    for (const c of checks || []) results[c.opening_id] = { status: c.status || undefined, mode: c.mode || undefined, note: c.note || "", w: c.measured_w || "", h: c.measured_h || "", ts: Date.parse(c.updated_at) || Date.now() };
+    const store = _verifyMakeStore(vj.id, results);
+    const mod = await import("./verify/verify.js");
+    const theme = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+    _verifyApp = await mod.mountVerify(s, { jobData: vj.data, store, theme, initialTab: view === "order" ? "order" : "3d", onClose: closeVerify });
+    _verifySlug = slug; _verifyCtx = { id: vj.id, store };
+    if (view === "walk") _verifyApp.startWalk(0);
+    try { window.track("verify_opened", {}); } catch (_) {}
+  } catch (e) {
+    console.error("[verify]", e);
+    _verifyMessage("Couldn't load the 3D verifier. Check your connection and try again.");
+  } finally { _verifyOpening = false; }
+}
+function closeVerify() {
+  const s = document.getElementById("verifyScreen");
+  if (s) { s.classList.add("hidden"); }
+  document.body.style.overflow = "";
+  if (_verifyApp) { try { _verifyApp.destroy(); } catch (_) {} _verifyApp = null; _verifySlug = null; }
+  if (_verifyCtx && _verifyCtx.store) { try { _verifyCtx.store.dispose(); } catch (_) {} _verifyCtx = null; }
+  if (s && !_verifyApp) s.innerHTML = "";
+  if (/^#\/verify/.test(window.location.hash || "")) {
+    try { history.replaceState({}, "", window.location.pathname + window.location.search); } catch (_) {}
+  }
+}
+function handleVerifyHashRoute() {
+  const m = (window.location.hash || "").match(/^#\/verify(?:\/([a-z0-9-]+))?(?:\/(order|walk))?$/);
+  if (m) openVerify(m[1] || null, m[2] || null);
+  else if (!document.getElementById("verifyScreen")?.classList.contains("hidden")) closeVerify();
+}
+window.addEventListener("hashchange", handleVerifyHashRoute);
+document.addEventListener("click", async (e) => {
+  if (!e.target.closest) return;
+  const b = e.target.closest("[data-verify-link]");
+  if (b) { e.preventDefault(); openVerify(b.getAttribute("data-verify-link") || null); return; }
+  const j = e.target.closest("[data-verify-job]");
+  if (j) { e.preventDefault(); openVerifyForJob(j.getAttribute("data-verify-job")); return; }
+  if (e.target.closest("[data-verify-close]")) { e.preventDefault(); closeVerify(); return; }
+  const l = e.target.closest("[data-verify-linkjob]");
+  if (l) {
+    e.preventDefault();
+    const { error } = await sb.from("verify_jobs").update({ job_id: l.getAttribute("data-verify-jobid"), updated_at: new Date().toISOString() }).eq("id", l.getAttribute("data-verify-linkjob"));
+    if (error) { toast("Couldn't link the model — try again"); return; }
+    openVerifyForJob(l.getAttribute("data-verify-jobid"));
+  }
 }, false);
 
 /* ============================================================
@@ -43775,6 +43951,8 @@ async function boot() {
   handleLegalHashRoute();
   // Direct/shared URL → Learn guide (#/learn or #/learn/<section>)
   handleLearnHashRoute();
+  // Direct URL → 3D opening verifier (#/verify/<job>[/order|/walk])
+  handleVerifyHashRoute();
 }
 
 // Themed loading phrases, shown (rotating) while the boot sync runs long. The user's
