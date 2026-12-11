@@ -50,6 +50,9 @@
   // Public customer e-signature route (#/sign/<token>). Like the quote viewer,
   // it renders a standalone page and skips the calculator chrome + heavy libs.
   window.__PUBLIC_SIGN_ROUTE = /^#\/sign\//.test(window.location.hash || "");
+  // Public 3D opening verifier (#/v/<share code>) — opened from a shared link by
+  // crews / GCs with no Anchor account. Skips auth, the Supabase client and the app chrome.
+  window.__PUBLIC_VERIFY_ROUTE = /^#\/v\//.test(window.location.hash || "");
   // These two public routes are read/signed by homeowners on their own phones,
   // not installers on the job — let them pinch-zoom. Drop user-scalable=no
   // from the viewport meta on these routes only; the app keeps it disabled
@@ -123,7 +126,7 @@
   // needed when a PDF is exported/previewed, so they now lazy-load on first export via
   // loadJsPdf() (mirrors the existing loadPdfJs pattern). Version-pinned + SRI is
   // carried onto the dynamic <script> there, same as here.
-  if (!window.__PUBLIC_QUOTE_ROUTE && !window.__PUBLIC_SIGN_ROUTE) {
+  if (!window.__PUBLIC_QUOTE_ROUTE && !window.__PUBLIC_SIGN_ROUTE && !window.__PUBLIC_VERIFY_ROUTE) {
     document.write(
       '<script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.108.0/dist/umd/supabase.min.js" integrity="sha384-p3ppjAbdEPObbT9B8J3Jc/6aBp2Gl54cFACgyZjDVLaR3+KwIc+eeU9V6vqHa/Ml" crossorigin="anonymous"><\/script>'
     );
@@ -13178,7 +13181,7 @@
   async function flushUsage() {
     try {
       if (_flushing) return;
-      if (window.__PUBLIC_QUOTE_ROUTE || window.__PUBLIC_SIGN_ROUTE) return;
+      if (window.__PUBLIC_QUOTE_ROUTE || window.__PUBLIC_SIGN_ROUTE || window.__PUBLIC_VERIFY_ROUTE) return;
       if (typeof sb === "undefined" || !sb || typeof currentUser === "undefined" || !currentUser) return;
       if (!window.__usageQueue.length) return;
       _flushing = true;
@@ -13222,7 +13225,7 @@
 
     // Queue for cloud persistence (authed routes only)
     try {
-      if (!window.__PUBLIC_QUOTE_ROUTE && !window.__PUBLIC_SIGN_ROUTE) {
+      if (!window.__PUBLIC_QUOTE_ROUTE && !window.__PUBLIC_SIGN_ROUTE && !window.__PUBLIC_VERIFY_ROUTE) {
         window.__usageQueue.push({ name: name.slice(0, 80), props: sanitizeProps(safeProps), t: new Date().toISOString() });
         if (window.__usageQueue.length > QUEUE_CAP) {
           window.__usageQueue.splice(0, window.__usageQueue.length - QUEUE_CAP);
@@ -27777,11 +27780,11 @@ function _verifyEnsureCss() {
   const l = document.createElement("link"); l.id = "verifyCss"; l.rel = "stylesheet"; l.href = "verify/verify.css"; document.head.appendChild(l);
 }
 // Full-screen message / picker inside the verify overlay (signed-out, not found, choose a model).
-function _verifyMessage(html) {
+function _verifyMessage(html, noBack) {
   const s = document.getElementById("verifyScreen");
   s.innerHTML = '<div style="position:absolute;inset:0;overflow:auto;display:grid;place-items:center;padding:24px;font:500 14px Inter,sans-serif;color:#cbd5e1;background:radial-gradient(120% 80% at 20% 0%,#16223f 0%,#020617 60%)">'
     + '<div style="max-width:460px;width:100%;text-align:center">' + html
-    + '<div style="margin-top:18px"><button type="button" data-verify-close style="color:#C9A558;font-weight:700">‹ Back to Anchor</button></div></div></div>';
+    + (noBack ? "" : '<div style="margin-top:18px"><button type="button" data-verify-close style="color:#C9A558;font-weight:700">‹ Back to Anchor</button></div>') + '</div></div>';
 }
 function _verifyShowScreen() {
   const s = document.getElementById("verifyScreen");
@@ -27816,8 +27819,44 @@ async function openVerifyForJob(jobId) {
 // Per-opening results ⇄ public.verify_checks. Every change is queued on this device first
 // (anchor_verify_pending_<id>) so a dead spot on site loses nothing; the queue drains on
 // each save, on reconnect and the next time the job is opened.
-function _verifyMakeStore(verifyId, results) {
-  const PK = "anchor_verify_pending_" + verifyId;
+// Public-link calls go straight to PostgREST with the anon key — the public route
+// never loads the Supabase client. Only the two verify_share_* functions are reachable.
+async function _verifyRpc(fn, args) {
+  const r = await fetch(SUPABASE_URL + "/rest/v1/rpc/" + fn, {
+    method: "POST",
+    headers: { apikey: SUPABASE_ANON_KEY, Authorization: "Bearer " + SUPABASE_ANON_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify(args),
+  });
+  if (!r.ok) throw new Error("verify rpc " + fn + " " + r.status);
+  return r.json();
+}
+function _verifyOwnerTransport(verifyId) {
+  return {
+    async send(id, rec) {
+      const req = rec
+        ? sb.from("verify_checks").upsert({ verify_id: verifyId, opening_id: id, status: rec.status || null, mode: rec.mode || null, note: rec.note || null,
+            measured_w: rec.w || null, measured_h: rec.h || null, updated_by: currentUser && currentUser.id, updated_at: new Date(rec.ts || Date.now()).toISOString() })
+        : sb.from("verify_checks").delete().eq("verify_id", verifyId).eq("opening_id", id);
+      const { error } = await req;
+      if (error) throw error;
+    },
+    async clear() { const { error } = await sb.from("verify_checks").delete().eq("verify_id", verifyId); if (error) throw error; },
+  };
+}
+function _verifyShareTransport(token) {
+  return {
+    async send(id, rec) {
+      const ok = await _verifyRpc("verify_share_save", rec
+        ? { p_token: token, p_opening: id, p_status: rec.status || null, p_mode: rec.mode || null, p_note: rec.note || null,
+            p_w: rec.w || null, p_h: rec.h || null, p_at: new Date(rec.ts || Date.now()).toISOString() }
+        : { p_token: token, p_opening: id, p_delete: true });
+      if (ok !== true) throw new Error("link no longer works");
+    },
+    clear: null,   // only the owner can wipe all results
+  };
+}
+function _verifyMakeStore(queueKey, results, transport) {
+  const PK = "anchor_verify_pending_" + queueKey;
   const readQ = () => { try { return JSON.parse(localStorage.getItem(PK)) || {}; } catch (_) { return {}; } };
   const writeQ = (q) => { try { Object.keys(q).length ? localStorage.setItem(PK, JSON.stringify(q)) : localStorage.removeItem(PK); } catch (_) {} };
   let statusCb = () => {}, flushing = null;
@@ -27833,12 +27872,7 @@ function _verifyMakeStore(verifyId, results) {
         for (const id of ids) {
           const rec = q[id];
           try {
-            const req = rec
-              ? sb.from("verify_checks").upsert({ verify_id: verifyId, opening_id: id, status: rec.status || null, mode: rec.mode || null, note: rec.note || null,
-                  measured_w: rec.w || null, measured_h: rec.h || null, updated_by: currentUser && currentUser.id, updated_at: new Date(rec.ts || Date.now()).toISOString() })
-              : sb.from("verify_checks").delete().eq("verify_id", verifyId).eq("opening_id", id);
-            const { error } = await req;
-            if (error) throw error;
+            await transport.send(id, rec);
             const cur = readQ();   // only clear if nothing newer was queued meanwhile
             if (JSON.stringify(cur[id]) === JSON.stringify(rec)) { delete cur[id]; writeQ(cur); }
           } catch (e) { failed = true; console.warn("[verify] sync", id, e); }
@@ -27855,15 +27889,61 @@ function _verifyMakeStore(verifyId, results) {
   return {
     results,
     save(id, rec) { const q = readQ(); q[id] = rec ? JSON.parse(JSON.stringify(rec)) : null; writeQ(q); flush(); },
+    canClear: !!transport.clear,
     async clearAll() {
+      if (!transport.clear) return;
       writeQ({});
       statusCb("saving");
-      const { error } = await sb.from("verify_checks").delete().eq("verify_id", verifyId);
-      statusCb(error ? "error" : "saved");
+      try { await transport.clear(); statusCb("saved"); } catch (_) { statusCb("error"); }
     },
     onStatus(cb) { statusCb = cb || (() => {}); if (Object.keys(pending).length) flush(); },
     dispose() { window.removeEventListener("online", onOnline); },
   };
+}
+function _verifyRowsToResults(rows) {
+  const results = {};
+  for (const c of rows || []) results[c.opening_id] = { status: c.status || undefined, mode: c.mode || undefined, note: c.note || "", w: c.measured_w || "", h: c.measured_h || "", ts: Date.parse(c.updated_at) || Date.now() };
+  return results;
+}
+const _verifyShareUrl = (token) => token ? location.origin + "/#/v/" + token : null;
+const _verifyNewToken = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()).replace(/[^a-f0-9]/gi, "").slice(0, 32).padEnd(32, "0");
+// Owner's Share sheet: read / turn on / new code / turn off the public link (RLS: owner-only update).
+function _verifyOwnerShare(verifyId) {
+  const setToken = async (token) => {
+    const { error } = await sb.from("verify_jobs").update({ share_token: token, updated_at: new Date().toISOString() }).eq("id", verifyId);
+    if (error) throw error;
+    return _verifyShareUrl(token);
+  };
+  return {
+    async get() { const { data, error } = await sb.from("verify_jobs").select("share_token").eq("id", verifyId).maybeSingle(); if (error) throw error; return _verifyShareUrl(data && data.share_token); },
+    enable: () => setToken(_verifyNewToken()),
+    regenerate: () => setToken(_verifyNewToken()),
+    disable: () => setToken(null),
+  };
+}
+// Public link: #/v/<code>. No sign-in; reads and saves through the verify_share_* functions.
+async function openVerifyShared(token, view) {
+  const s = document.getElementById("verifyScreen");
+  if (!s || _verifyOpening) return;
+  _verifyShowScreen();
+  if (_verifyApp && _verifySlug === "v:" + token) { _verifyApp.setTab(view === "order" ? "order" : "3d"); return; }
+  if (_verifyApp) { try { _verifyApp.destroy(); } catch (_) {} _verifyApp = null; }
+  if (_verifyCtx && _verifyCtx.store) { try { _verifyCtx.store.dispose(); } catch (_) {} }
+  _verifyOpening = true; _verifyEnsureCss();
+  s.innerHTML = '<div style="position:absolute;inset:0;display:grid;place-items:center;color:#C9A558;font:600 14px Inter,sans-serif;letter-spacing:.05em">Loading 3D verifier…</div>';
+  try {
+    const res = await _verifyRpc("verify_share_get", { p_token: token });
+    if (!res || !res.data) { _verifyMessage('<div style="font:400 22px Anton,Impact,sans-serif;letter-spacing:.06em;color:#C9A558">LINK NOT AVAILABLE</div><p style="margin-top:8px">This 3D verifier link was turned off or replaced. Ask whoever sent it for a new one.</p>', true); return; }
+    const store = _verifyMakeStore("v_" + token, _verifyRowsToResults(res.checks), _verifyShareTransport(token));
+    const mod = await import("./verify/verify.js");
+    const theme = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+    _verifyApp = await mod.mountVerify(s, { jobData: res.data, store, theme, initialTab: view === "order" ? "order" : "3d" });
+    _verifySlug = "v:" + token; _verifyCtx = { store };
+    if (view === "walk") _verifyApp.startWalk(0);
+  } catch (e) {
+    console.error("[verify]", e);
+    _verifyMessage("Couldn't load the 3D verifier. Check your connection and try again.", true);
+  } finally { _verifyOpening = false; }
 }
 async function openVerify(slug, view) {
   const s = document.getElementById("verifyScreen");
@@ -27884,17 +27964,15 @@ async function openVerify(slug, view) {
   _verifyOpening = true; _verifyEnsureCss();
   s.innerHTML = '<div style="position:absolute;inset:0;display:grid;place-items:center;color:#C9A558;font:600 14px Inter,sans-serif;letter-spacing:.05em">Loading 3D verifier…</div>';
   try {
-    const { data: vj, error } = await sb.from("verify_jobs").select("id,slug,job_id,data").eq("slug", slug).maybeSingle();
+    const { data: vj, error } = await sb.from("verify_jobs").select("id,slug,job_id,data").eq("slug", slug).eq("user_id", currentUser.id).maybeSingle();
     if (error) throw error;
     if (!vj) { _verifyMessage("No 3D model called <b>" + escHtml(slug) + "</b> on your account."); return; }
     const { data: checks, error: cErr } = await sb.from("verify_checks").select("opening_id,status,mode,note,measured_w,measured_h,updated_at").eq("verify_id", vj.id);
     if (cErr) throw cErr;
-    const results = {};
-    for (const c of checks || []) results[c.opening_id] = { status: c.status || undefined, mode: c.mode || undefined, note: c.note || "", w: c.measured_w || "", h: c.measured_h || "", ts: Date.parse(c.updated_at) || Date.now() };
-    const store = _verifyMakeStore(vj.id, results);
+    const store = _verifyMakeStore(vj.id, _verifyRowsToResults(checks), _verifyOwnerTransport(vj.id));
     const mod = await import("./verify/verify.js");
     const theme = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
-    _verifyApp = await mod.mountVerify(s, { jobData: vj.data, store, theme, initialTab: view === "order" ? "order" : "3d", onClose: closeVerify });
+    _verifyApp = await mod.mountVerify(s, { jobData: vj.data, store, theme, initialTab: view === "order" ? "order" : "3d", onClose: closeVerify, share: _verifyOwnerShare(vj.id) });
     _verifySlug = slug; _verifyCtx = { id: vj.id, store };
     if (view === "walk") _verifyApp.startWalk(0);
     try { window.track("verify_opened", {}); } catch (_) {}
@@ -27915,7 +27993,10 @@ function closeVerify() {
   }
 }
 function handleVerifyHashRoute() {
-  const m = (window.location.hash || "").match(/^#\/verify(?:\/([a-z0-9-]+))?(?:\/(order|walk))?$/);
+  const h = window.location.hash || "";
+  const v = h.match(/^#\/v\/([A-Za-z0-9_-]{24,64})(?:\/(order|walk))?$/);
+  if (v) { openVerifyShared(v[1], v[2] || null); return; }
+  const m = h.match(/^#\/verify(?:\/([a-z0-9-]+))?(?:\/(order|walk))?$/);
   if (m) openVerify(m[1] || null, m[2] || null);
   else if (!document.getElementById("verifyScreen")?.classList.contains("hidden")) closeVerify();
 }
@@ -43828,6 +43909,11 @@ async function boot() {
   // Public e-signature route (#/sign/...) — the PublicSign IIFE renders it.
   // Don't init the calculator chrome, auth, or supabase client.
   if (window.__PUBLIC_SIGN_ROUTE || /^#\/sign\//.test(window.location.hash || "")) {
+    return;
+  }
+  // Public 3D verifier link (#/v/<code>) — no auth, no Supabase client, no app chrome.
+  if (window.__PUBLIC_VERIFY_ROUTE || /^#\/v\//.test(window.location.hash || "")) {
+    handleVerifyHashRoute();
     return;
   }
   // Keyboard dismissal must exist before any auth decision, for the same reason
