@@ -151,7 +151,8 @@ export async function mountVerify(root, opts = {}) {
       <div class="vf-sp"></div>
       <span class="vf-sync" data-vf-sync hidden></span>
       <div class="vf-tools" data-vf-3dtools>
-        <button class="vf-btn gold" data-vf="walk">Walk site</button>
+        ${opts.initialView === "supplier" ? "" : `<button class="vf-btn gold" data-vf="walk">Walk site</button>`}
+        <button class="vf-btn${opts.initialView === "supplier" ? " gold" : ""}" data-vf="supplier">Supplier info<span class="vf-badge" data-sup-badge hidden></span></button>
         ${opts.share ? `<button class="vf-btn" data-vf="share">Share</button>` : ""}
         <button class="vf-btn" data-vf="list">List</button>
         <button class="vf-btn" data-vf="home">Overview</button>
@@ -176,6 +177,7 @@ export async function mountVerify(root, opts = {}) {
       </div>
       <div class="vf-hint">Drag to spin · pinch or scroll to zoom · tap an opening</div>
       <div class="vf-walk" hidden></div>
+      <div class="vf-sup" hidden></div>
       <div class="vf-sheet" hidden></div>
       <div class="vf-loading">Building model…</div>
     </div>
@@ -530,6 +532,7 @@ export async function mountVerify(root, opts = {}) {
   function decorate() {
     for (const o of OPS) { if (!o.tagEl) continue; const r = walkState.results[o.id]; o.tagEl.classList.toggle("w-ok", r?.status === "ok"); o.tagEl.classList.toggle("w-bad", r?.status === "bad"); }
     root.querySelectorAll(".vf-item").forEach(b => { const r = walkState.results[b.dataset.id]; b.dataset.walk = r ? r.status : ""; });
+    if (typeof renderSup === "function") renderSup();
   }
 
   /* ---------------- state / UI ---------------- */
@@ -571,7 +574,9 @@ export async function mountVerify(root, opts = {}) {
     if (walking && tab === "3d") { const ph = $(".vf-walk").offsetHeight + 26; camera.aspect = w / (h + ph); camera.setViewOffset(w, h + ph, 0, 0, w, h); camera.updateProjectionMatrix(); return { VH: h + ph, fw: w - 24, fh: h - ph - 30 }; }
     if (!selected || tab !== "3d") { camera.clearViewOffset(); camera.aspect = w / h; camera.updateProjectionMatrix(); return { VH: h, fw: w, fh: h }; }
     if (w > 820) { const pw = 384; camera.aspect = (w + pw) / h; camera.setViewOffset(w + pw, h, pw, 0, w, h); camera.updateProjectionMatrix(); return { VH: h, fw: w - pw - 24, fh: h - 110 }; }
-    const ph = panel.offsetHeight + 84; camera.aspect = w / (h + ph); camera.setViewOffset(w, h + ph, 0, ph, w, h); camera.updateProjectionMatrix(); return { VH: h + ph, fw: w - 16, fh: h - ph - 20 };
+    // phone: frame the opening between the Supplier bar (top, if shown) and the panel (bottom)
+    const tb = supOpen && !supEl.hidden ? supEl.offsetHeight + 8 : 0;
+    const ph = panel.offsetHeight + 84, F = h + ph - tb; camera.aspect = w / F; camera.setViewOffset(w, F, 0, ph - tb, w, h); camera.updateProjectionMatrix(); return { VH: F, fw: w - 16, fh: h - ph - tb - 20 };
   }
   function flyTo(pos, target, dur = 850) { const p0 = camera.position.clone(), t0 = controls.target.clone(); tween("cam", dur, k => { const e = ease.io(k); camera.position.lerpVectors(p0, pos, e); controls.target.lerpVectors(t0, target, e); }); }
 
@@ -762,6 +767,7 @@ export async function mountVerify(root, opts = {}) {
     else if (a === "rules") $(".vf-modal").hidden = false;
     else if (a === "walk") openWalkSheet(false);
     else if (a === "share") openShareSheet();
+    else if (a === "supplier") toggleSup();
     else if (a === "closeRules") $(".vf-modal").hidden = true;
   });
   on($(".vf-modal"), "click", e => { if (e.target.classList.contains("vf-modal")) e.target.hidden = true; });
@@ -809,7 +815,11 @@ export async function mountVerify(root, opts = {}) {
       <div class="vf-shead"><h3>Share</h3><button class="x" data-sh="close" aria-label="Close">×</button></div>
       ${err ? `<p class="vf-flag error">${esc(err)}</p>` : ""}
       ${url ? `<p class="vf-mute">Anyone with this link can open the 3D model and the order sheet and walk the site, with no Anchor account. Their ✓ / ✗ and notes save to this job. Vendor dollar totals are hidden.</p>
+        <div class="vf-h" style="margin-top:12px">Crew link</div>
         <div class="vf-sharebox"><input readonly value="${esc(url)}" data-sh-url><button class="vf-btn gold" data-sh="copy">Copy</button></div>
+        <div class="vf-h" style="margin-top:12px">Supplier link</div>
+        <p class="vf-mute">Opens straight to Supplier info: the plan-vs-order mismatches and site-walk ✗s, each one tappable.</p>
+        <div class="vf-sharebox"><input readonly value="${esc(url + "/supplier")}" data-sh-url><button class="vf-btn gold" data-sh="copy">Copy</button></div>
         <div class="vf-sbtns" style="margin-top:12px"><button data-sh="disable" class="ghost">Turn off link</button><button data-sh="regenerate" class="ghost2">New link</button></div>
         <p class="vf-mute" style="margin-top:8px">New link stops the old one from working.</p>`
       : `<p class="vf-mute">Sharing is off. Turn it on to get a link anyone can open, with no Anchor account. Vendor dollar totals stay hidden.</p>
@@ -820,7 +830,7 @@ export async function mountVerify(root, opts = {}) {
     const b = e.target.closest("[data-sh]"); if (!b) return; const a = b.dataset.sh;
     if (a === "close") { sheetEl.hidden = true; return; }
     if (a === "copy") {
-      const i = sheetEl.querySelector("[data-sh-url]");
+      const i = b.parentElement.querySelector("[data-sh-url]");
       try { await navigator.clipboard.writeText(i.value); } catch (_) { i.select(); try { document.execCommand("copy"); } catch (_) {} }
       b.textContent = "Copied ✓"; return;
     }
@@ -829,7 +839,67 @@ export async function mountVerify(root, opts = {}) {
     if (a === "enable" || a === "disable" || a === "regenerate") openShareSheet(a);
   });
 
+  /* ---------------- SUPPLIER INFO ----------------
+     One drop-down for the window / door supplier: every opening where the plan and the
+     order disagree (type, count, panels, size) plus anything the site walk marked ✗.
+     Grouped by vendor; tap one to fly to it. Matching tags light up in 3D. */
+  const supEl = $(".vf-sup");
+  let supOpen = false, supExpanded = true;
+  const sizeTxt = (a) => `${ftin(a[0])} × ${ftin(a[1])}`;
+  function supReasons(o) {
+    const out = [], ord = o.order, plan = o.plan || {};
+    for (const f of o.flags) {
+      if (f.code === "TYPE") out.push(`Plan: <b>${esc(TYPE_LABEL[plan.type] || plan.type)}</b>${plan.callout ? ` (${esc(plan.callout)})` : ""} · Order: <b>${esc(TYPE_LABEL[ord.type] || ord.type)}</b>`);
+      else if (f.code === "COUNT") { const have = ord.type === "FRENCH" ? (ord.panels || ord.units) : ord.units; out.push(`Plan shows <b>${plan.count}</b> · Order has <b>${have}</b>`); }
+      else if (f.code === "PANELS") out.push(`Plan: <b>${plan.panels}-panel</b> · Order: <b>${ord.panels}-panel</b>`);
+      else if (f.code === "SIZE") {
+        const dw = ord.unit[0] - plan.size[0], dh = ord.unit[1] - plan.size[1];
+        const d = [dw ? (dw > 0 ? "+" : "−") + frac(Math.abs(dw)) + " W" : "", dh ? (dh > 0 ? "+" : "−") + frac(Math.abs(dh)) + " H" : ""].filter(Boolean).join(", ");
+        out.push(`Size: plan <b>${sizeTxt(plan.size)}</b> · order <b>${sizeTxt(ord.unit)}</b> <span class="d">${d}</span>`);
+      }
+      else if (f.code === "NOT_ORDERED") out.push(`<b>Not on any order</b>`);
+    }
+    const r = walkState.results[o.id];
+    if (r && r.status === "bad") {
+      const m = r.w || r.h ? ` · measured <b>${esc(r.w || "—")} × ${esc(r.h || "—")}</b>` : "";
+      out.push(`<span class="site">Site walk ✗</span> ${esc(r.note || "No note")}${m}${r.mode ? ` <span class="d">(${LBL[r.mode] || r.mode})</span>` : ""}`);
+    }
+    return out;
+  }
+  function supItems() { return walkOrder.concat(OPS.filter(o => !walkOrder.includes(o))).map(o => ({ o, why: supReasons(o) })).filter(x => x.why.length); }
+  function renderSup() {
+    const items = supItems(), ids = new Set(items.map(x => x.o.id));
+    const badge = $("[data-sup-badge]"); if (badge) { badge.hidden = !items.length; badge.textContent = items.length; }
+    for (const o of OPS) if (o.tagEl) o.tagEl.classList.toggle("sup", ids.has(o.id));
+    root.querySelector(".vf").classList.toggle("sup-on", supOpen);
+    if (!supOpen) { supEl.hidden = true; return; }
+    const groups = new Map();
+    for (const it of items) { const v = it.o.order ? it.o.order.vendor : "Not on an order"; if (!groups.has(v)) groups.set(v, []); groups.get(v).push(it); }
+    supEl.innerHTML = `<button class="vf-sup-head" data-sup="toggle" aria-expanded="${supExpanded}"><b>Supplier info</b><span>${items.length ? `${items.length} to review` : "Nothing to review"}</span><i>▾</i></button>
+      <div class="vf-sup-body">
+        <p class="vf-mute">${items.length ? "Where the plan and the order don't match, plus anything marked wrong on the site walk. Tap one to go to it." : "The plan and the orders match, and nothing was marked wrong on the site walk."}</p>
+        ${[...groups].map(([v, list]) => `<h4>${esc(v)} <span>${list.length}</span></h4>${list.map(({ o, why }) => `<button class="vf-sup-item${selected === o ? " sel" : ""}" data-sup-id="${esc(o.id)}"><b class="vf-tag sm error">${esc(o.id)}</b><span><strong>${esc(o.room || o.name)}</strong>${o.order && o.order.quote ? `<small>Quote ${esc(o.order.quote)}${o.order.line ? ` · line ${esc(o.order.line)}` : ""}</small>` : ""}${why.map(w => `<em>${w}</em>`).join("")}</span><i>›</i></button>`).join("")}`).join("")}
+        <div class="vf-sup-foot"><button data-sup="close">Close</button></div>
+      </div>`;
+    supEl.classList.toggle("open", supExpanded);
+    supEl.hidden = false;
+  }
+  function toggleSup(force) {
+    supOpen = force === undefined ? !supOpen : force; supExpanded = true;
+    if (supOpen) { if (size().w > 820) list.classList.add("hide"); else list.classList.remove("show"); }
+    const btn = $('[data-vf="supplier"]'); if (btn) btn.classList.toggle("on", supOpen);
+    renderSup();
+  }
+  on(supEl, "click", e => {
+    const it = e.target.closest("[data-sup-id]");
+    if (it) { const o = OPS.find(x => x.id === it.dataset.supId); supExpanded = false; renderSup(); select(o); renderSup(); return; }
+    const b = e.target.closest("[data-sup]"); if (!b) return;
+    if (b.dataset.sup === "toggle") { supExpanded = !supExpanded; renderSup(); }
+    else if (b.dataset.sup === "close") toggleSup(false);
+  });
+
   function startWalk(i) {
+    if (supOpen) toggleSup(false);
     sheetEl.hidden = true; walking = true; root.querySelector(".vf").classList.add("walking");
     panel.classList.remove("show"); list.classList.add("hide"); list.classList.remove("show");
     roofGroup.visible = true; $('[data-vf="roof"]').classList.add("on");
@@ -906,7 +976,7 @@ export async function mountVerify(root, opts = {}) {
   on(renderer.domElement, "pointermove", e => { toPtr(e); ray.setFromCamera(ptr, camera); renderer.domElement.style.cursor = ray.intersectObjects(hitboxes, false)[0] ? "pointer" : ""; });
   on(window, "keydown", e => {
     if (e.key !== "Escape") return;
-    if (!sheetEl.hidden) sheetEl.hidden = true; else if (walking) endWalk(false); else if (selected) overview();
+    if (!sheetEl.hidden) sheetEl.hidden = true; else if (walking) endWalk(false); else if (supOpen && supExpanded && !selected) toggleSup(false); else if (selected) overview();
   });
 
   /* ---------------- resize / loop ---------------- */
@@ -935,10 +1005,12 @@ export async function mountVerify(root, opts = {}) {
   $(".vf-loading").remove();
   setTimeout(() => { const h = root.querySelector(".vf-hint"); if (h) h.style.opacity = 0; }, 6000);
   if (opts.initialTab === "order") setTab("order");
+  renderSup();
+  if (opts.initialView === "supplier") toggleSup(true);
 
   return {
     job, walkOrder: () => walkOrder.map(o => o.id), startWalk,
-    applyRemote(id, rec) { if (rec) walkState.results[id] = rec; else delete walkState.results[id]; decorate(); if (tab === "order") renderOrder(); }, select: (id) => select(OPS.find(o => o.id === id)), overview, setTab,
+    applyRemote(id, rec) { if (rec) walkState.results[id] = rec; else delete walkState.results[id]; decorate(); if (tab === "order") renderOrder(); }, select: (id) => select(OPS.find(o => o.id === id)), overview, setTab, showSupplier: () => toggleSup(true),
     destroy() {
       renderer.setAnimationLoop(null); disposers.forEach(f => { try { f(); } catch (_) {} });
       scene.traverse(o => { if (o.geometry) o.geometry.dispose(); const m = o.material; if (m) (Array.isArray(m) ? m : [m]).forEach(x => { x.map && x.map.dispose(); x.dispose(); }); });
