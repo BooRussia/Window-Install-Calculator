@@ -63,9 +63,14 @@ export function analyzeJob(job) {
     else if (isDoor) { o.ro = [o.unit[0] + R.roAdd, o.mo[1] - R.buck]; o.roSrc = "calc"; }
     else { o.ro = [o.unit[0] + R.roAdd, o.unit[1] + R.roAdd]; o.roSrc = "calc"; }
 
+    // Overhead garage doors are by others: kept only as plain holes in the 3D walls,
+    // never listed, flagged, walked or put on the order sheet.
+    o.byOthers = isOH || (R.byOthersKinds || []).includes(o.kind);
+    if (o.byOthers) { o.flags = []; o.status = "ok"; o.flagCount = 0; continue; }
+
     // ---------- flags ----------
     const F = []; const add = (sev, code, msg) => F.push({ sev, code, msg });
-    if (!ord) add("info", "NOT_ORDERED", "Not on any of these orders. Sizes are from the plan callout (door by others).");
+    if (!ord) add("info", "NOT_ORDERED", "Not on any of these orders. Sizes are from the plan callout.");
     if (ord && plan.type && ord.type && plan.type !== ord.type)
       add("error", "TYPE", `Type mismatch: the plan calls ${TYPE_LABEL[plan.type] || plan.type} (${plan.callout}), but the order is ${TYPE_LABEL[ord.type] || ord.type}.`);
     if (ord && plan.count) {
@@ -183,10 +188,9 @@ export async function mountVerify(root, opts = {}) {
         <tr><td>Swing / French door in CMU</td><td>W: unit + ${R.doorMOWidth}" · H: unit + ${R.doorMOHeight}"</td><td>head buck only, no sill buck</td></tr>
         <tr><td>Euro-Wall multi-slide</td><td>unit + ${R.multiSlideMO}" W &amp; H</td><td>calc: unit + ½" W · M.O. − 1½" H</td></tr>
         <tr><td>Stick framed (dormer, gables)</td><td>N/A</td><td>unit + ${R.roAdd}" W &amp; H, no buck</td></tr>
-        <tr><td>Overhead garage doors</td><td>door size per plan</td><td>by others</td></tr>
       </table>
       <p class="vf-warnbox">⚠ <b>Door height:</b> the Anchor calculator adds 3½" to door height (96 → 99½). The vendors and Anchor's own no-sill buck rule give ~98, so this page uses unit + 2". Window heads are assumed at 8'-2" M.O. to match the doors.</p>
-      <p class="vf-mute">Flags: <b class="err">plan ≠ order</b> means type, count, panel or size differ. <b class="warn">check</b> means egress, an untagged location, or an M.O. that doesn't match the rule. Field check: within ±${frac(R.fieldOk)} = OK, within ±${frac(R.fieldCheck)} = check.</p>
+      <p class="vf-mute">Flags: <b class="err">plan ≠ order</b> means type, count, panel or size differ. <b class="warn">check</b> means egress, an untagged location, or an M.O. that doesn't match the rule. Garage doors are by others and aren't verified here. Field check: within ±${frac(R.fieldOk)} = OK, within ±${frac(R.fieldCheck)} = check.</p>
       <p style="text-align:right;margin:12px 0 0"><button class="vf-btn" data-vf="closeRules">Close</button></p>
     </div></div>
   </div>`;
@@ -431,7 +435,9 @@ export async function mountVerify(root, opts = {}) {
     if (!o.el) continue;
     const el = o.el, n = el.outward, X = new THREE.Vector3().crossVectors(UP, n);
     const g = new THREE.Group(); g.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(X, UP, n));
-    g.position.copy(W(el.a[0] + el.dir.x * o.u, el.a[1] + el.dir.z * o.u, 0)); openGroup.add(g); o.g = g; o.n = n.clone();
+    g.position.copy(W(el.a[0] + el.dir.x * o.u, el.a[1] + el.dir.z * o.u, 0)); openGroup.add(g); o.n = n.clone();
+    if (o.byOthers) { const u = makeUnit(o); u.position.y = o.s; g.add(u); continue; }
+    o.g = g;
     const isDoor = o.kind !== "window", s = o.s;
     let moR = null, roR = null;
     if (o.struct === "block") {
@@ -485,6 +491,8 @@ export async function mountVerify(root, opts = {}) {
     const to = new CSS2DObject(td); to.position.set(0, hole.y1 + .9, .3); g.add(to); o.tagObj = to; o.tagEl = td;
   }
 
+  const OPS = job.openings.filter(o => !o.byOthers);   // what the crew actually verifies
+
   /* ---------------- walk order: clockwise from the opening left of the front door ---------------- */
   // Standing outside facing any wall, "to my left" is clockwise seen from above (plan north up).
   const PERIM = (() => {
@@ -497,10 +505,10 @@ export async function mountVerify(root, opts = {}) {
     for (const sg of PERIM.segs) { const dx = sg.b[0] - sg.a[0], dy = sg.b[1] - sg.a[1]; let t = ((x - sg.a[0]) * dx + (y - sg.a[1]) * dy) / (sg.L * sg.L); t = Math.max(0, Math.min(1, t)); const d = Math.hypot(x - sg.a[0] - dx * t, y - sg.a[1] - dy * t); if (d < best - 1e-6) { best = d; bp = sg.s + t * sg.L; } }
     return PERIM.cw ? bp : PERIM.total - bp;
   }
-  const startO = job.openings.find(o => o.id === (job.walk && job.walk.start)) || job.openings.find(o => o.kind === "door" && /entry|front/i.test(o.name)) || job.openings[0];
+  const startO = OPS.find(o => o.id === (job.walk && job.walk.start)) || OPS.find(o => o.kind === "door" && /entry|front/i.test(o.name)) || OPS[0];
   const walkOrder = (() => {
     const P = PERIM.total, pd = perimAt(startO.at);
-    return job.openings.filter(o => o.g).map(o => { let d = (perimAt(o.at) - pd + P) % P; if (d < .05 || d > P - .05) d = P + (o === startO ? 0 : .01); return { o, d }; })
+    return OPS.filter(o => o.g).map(o => { let d = (perimAt(o.at) - pd + P) % P; if (d < .05 || d > P - .05) d = P + (o === startO ? 0 : .01); return { o, d }; })
       .sort((a, b) => a.d - b.d || a.o.s - b.o.s).map(x => x.o);
   })();
   const WKEY = "anchor_verify_walk_" + job.job.slug;
@@ -519,7 +527,7 @@ export async function mountVerify(root, opts = {}) {
   const sizeOf = (o, k) => k === "unit" ? o.unit : o[k];
   function modeFor(o, want) { if (want === "mo" && !o.mo) return "ro"; if (want === "ro" && !o.ro) return o.mo ? "mo" : "unit"; return want; }
   function decorate() {
-    for (const o of job.openings) { if (!o.tagEl) continue; const r = walkState.results[o.id]; o.tagEl.classList.toggle("w-ok", r?.status === "ok"); o.tagEl.classList.toggle("w-bad", r?.status === "bad"); }
+    for (const o of OPS) { if (!o.tagEl) continue; const r = walkState.results[o.id]; o.tagEl.classList.toggle("w-ok", r?.status === "ok"); o.tagEl.classList.toggle("w-bad", r?.status === "bad"); }
     root.querySelectorAll(".vf-item").forEach(b => { const r = walkState.results[b.dataset.id]; b.dataset.walk = r ? r.status : ""; });
   }
 
@@ -540,7 +548,7 @@ export async function mountVerify(root, opts = {}) {
     tween(key, show ? 620 : 320, k => { const e = show ? ease.back(k) : ease.in(k); kids.forEach((c, i) => c.position.lerpVectors(from[i], to[i], e)); }, () => { if (!show) grp.visible = false; kids.forEach(c => c.position.copy(c.userData.home)); });
   }
   function applyLayers(changed) {
-    for (const o of job.openings) {
+    for (const o of OPS) {
       if (!o.g) continue; const sel = o === selected;
       for (const [k, grp] of [["ro", o.lum], ["unit", o.un]]) {
         if (sel && changed === k) flyPieces(grp, L[k], o.id + k);
@@ -573,7 +581,7 @@ export async function mountVerify(root, opts = {}) {
     selected = o; $(".vf-hint").style.opacity = 0;
     Object.assign(L, o.struct === "frame" ? { mo: false, ro: true, unit: false } : { mo: true, ro: false, unit: false });
     renderPanel(o); applyLayers(null);
-    job.openings.forEach(p => p.tagEl && p.tagEl.classList.toggle("sel", p === o));
+    OPS.forEach(p => p.tagEl && p.tagEl.classList.toggle("sel", p === o));
     $$(".vf-item").forEach(i => i.classList.toggle("sel", i.dataset.id === o.id));
     if (size().w > 820) list.classList.add("hide"); else list.classList.remove("show");
     frameOpening(o);
@@ -595,7 +603,7 @@ export async function mountVerify(root, opts = {}) {
     selected = null; Object.assign(L, { mo: true, ro: true, unit: true }); updateView();
     if (size().w > 820) list.classList.remove("hide");
     applyLayers(null); panel.classList.remove("show");
-    job.openings.forEach(p => p.tagEl && p.tagEl.classList.remove("sel")); $$(".vf-item").forEach(i => i.classList.remove("sel"));
+    OPS.forEach(p => p.tagEl && p.tagEl.classList.remove("sel")); $$(".vf-item").forEach(i => i.classList.remove("sel"));
     flyTo(new THREE.Vector3(-92, 60, 80), new THREE.Vector3(2, 5, 2));
   }
   const srcLabel = { mfr: "mfr R/O on order", calc: "calc · inside bucks", rule: "rule · unit + ½\"", order: "on order", quote: "on order", plan: "plan size" };
@@ -613,7 +621,7 @@ export async function mountVerify(root, opts = {}) {
     const saved = walkState.results[o.id] || {};
     panel.innerHTML = `
     <div class="vf-ph"><span class="vf-tag ${o.status}">${esc(o.id)}</span><div><div class="t">${esc(o.name)}</div><div class="s">${esc(o.room)} · ${faceName(o.n)} elevation</div></div><button class="x" aria-label="Close">×</button></div>
-    <div class="vf-struct ${o.struct}">${block ? "CMU BLOCK WALL · MASONRY OPENING" : "WOOD FRAME · ROUGH OPENING"}<span>${block ? (o.kind === "ohgd" ? "Block opening, door by others" : "8\" CMU · 1½\" PT buck · verify the M.O. in the block") : "Stick framed · no masonry · verify the R.O. between the lumber"}</span></div>
+    <div class="vf-struct ${o.struct}">${block ? "CMU BLOCK WALL · MASONRY OPENING" : "WOOD FRAME · ROUGH OPENING"}<span>${block ? "8\" CMU · 1½\" PT buck · verify the M.O. in the block" : "Stick framed · no masonry · verify the R.O. between the lumber"}</span></div>
     ${walkState.results[o.id]?.status === "bad" ? walkPanelHTML(o) : ""}
     <div class="vf-rows">
       ${sizeRow("mo", "Masonry", o.mo, srcLabel[o.moSrc] || "", "N/A, stick framed")}
@@ -672,12 +680,12 @@ export async function mountVerify(root, opts = {}) {
 
   /* ---------------- list ---------------- */
   {
-    const grp = [["Doors", o => o.kind === "door"], ["Garage doors", o => o.kind === "ohgd"], ["Windows", o => o.kind === "window"]];
-    list.innerHTML = grp.map(([h, f]) => `<h4>${h}</h4>` + job.openings.filter(f).map(o => {
+    const grp = [["Doors", o => o.kind === "door"], ["Windows", o => o.kind === "window"]];
+    list.innerHTML = grp.filter(([, f]) => OPS.some(f)).map(([h, f]) => `<h4>${h}</h4>` + OPS.filter(f).map(o => {
       const sz = o.struct === "block" ? "MO " + pair(o.mo) : "RO " + pair(o.ro);
       return `<button class="vf-item" data-id="${esc(o.id)}"><i style="background:var(--vf-${o.struct})"></i><b>${esc(o.id)}</b><span>${esc(o.name)}</span>${o.flagCount ? `<u class="${o.status}">!</u>` : ""}<em>${sz}</em></button>`;
     }).join("")).join("");
-    list.querySelectorAll(".vf-item").forEach(b => b.onclick = () => select(job.openings.find(o => o.id === b.dataset.id)));
+    list.querySelectorAll(".vf-item").forEach(b => b.onclick = () => select(OPS.find(o => o.id === b.dataset.id)));
   }
 
   /* ---------------- order sheet ---------------- */
@@ -691,14 +699,14 @@ export async function mountVerify(root, opts = {}) {
     return worst <= R.fieldOk ? `<span class="vf-chip ok">field ✓</span>` : worst <= R.fieldCheck ? `<span class="vf-chip warn">field check</span>` : `<span class="vf-chip error">field ✗</span>`;
   }
   function renderOrder() {
-    const groups = job.orders.map(ord => ({ ord, items: job.openings.filter(o => o.order && o.order.vendor === ord.vendor) }));
-    const none = job.openings.filter(o => !o.order); if (none.length) groups.push({ ord: null, items: none });
-    const errs = job.openings.filter(o => o.status === "error").length, warns = job.openings.filter(o => o.status === "warn").length;
+    const groups = job.orders.map(ord => ({ ord, items: OPS.filter(o => o.order && o.order.vendor === ord.vendor) }));
+    const none = OPS.filter(o => !o.order); if (none.length) groups.push({ ord: null, items: none });
+    const errs = OPS.filter(o => o.status === "error").length, warns = OPS.filter(o => o.status === "warn").length;
     const pass = (o) => orderFilter === "all" || (orderFilter === "flags" ? o.flagCount > 0 : true);
     const chips = (o) => o.flags.filter(f => f.sev !== "info").map(f => `<span class="vf-chip ${f.sev}" title="${esc(f.msg)}">${esc(f.code.replace("_", " ").toLowerCase())}</span>`).join("") || `<span class="vf-chip ok">match</span>`;
     orderEl.innerHTML = `
       <div class="vf-osum">
-        <div class="vf-stat"><b>${job.openings.length}</b><span>openings</span></div>
+        <div class="vf-stat"><b>${OPS.length}</b><span>openings</span></div>
         <div class="vf-stat"><b>${job.orders.length}</b><span>orders</span></div>
         <div class="vf-stat err"><b>${errs}</b><span>plan ≠ order</span></div>
         <div class="vf-stat warn"><b>${warns}</b><span>to check</span></div>
@@ -708,7 +716,7 @@ export async function mountVerify(root, opts = {}) {
       </div>
       ${groups.map(({ ord, items }) => {
         const rows = items.filter(pass); if (!rows.length) return "";
-        return `<div class="vf-og"><div class="vf-oh">${ord ? `<b>${esc(ord.vendor)}</b><span>Quote #${esc(ord.quote)} · ${esc(ord.dealer)} · ${esc(ord.date)}${ord.leadTime ? " · lead " + esc(ord.leadTime) : ""}</span><em>$${ord.total.toLocaleString(undefined, { minimumFractionDigits: 2 })}</em>` : `<b>Not on these orders</b><span>From the plan. By others.</span>`}</div>
+        return `<div class="vf-og"><div class="vf-oh">${ord ? `<b>${esc(ord.vendor)}</b><span>Quote #${esc(ord.quote)} · ${esc(ord.dealer)} · ${esc(ord.date)}${ord.leadTime ? " · lead " + esc(ord.leadTime) : ""}</span><em>$${ord.total.toLocaleString(undefined, { minimumFractionDigits: 2 })}</em>` : `<b>Not on these orders</b><span>On the plan but not on any order sheet.</span>`}</div>
         <div class="vf-otable"><div class="vf-tr th"><span>Line</span><span>Tag</span><span>Location / product</span><span>Unit</span><span>R.O.</span><span>M.O.</span><span>Plan callout</span><span>Status</span></div>
         ${rows.map(o => `<div class="vf-tr ${o.status}" data-oid="${esc(o.id)}" role="button" tabindex="0">
           <span class="mono">${esc(o.order ? o.order.line : "—")}</span>
@@ -724,13 +732,13 @@ export async function mountVerify(root, opts = {}) {
       }).join("")}
       <p class="vf-mute vf-onote">Tap a row to jump to that opening in 3D. M.O. comes from the order where the vendor wrote it; otherwise it's calculated by the Anchor rule (see Rules).</p>`;
     orderEl.querySelectorAll("[data-of]").forEach(b => b.onclick = () => { orderFilter = b.dataset.of; renderOrder(); });
-    orderEl.querySelectorAll(".vf-tr[data-oid]").forEach(r => { const go = () => select(job.openings.find(o => o.id === r.dataset.oid)); r.onclick = go; r.onkeydown = e => { if (e.key === "Enter") go(); }; });
+    orderEl.querySelectorAll(".vf-tr[data-oid]").forEach(r => { const go = () => select(OPS.find(o => o.id === r.dataset.oid)); r.onclick = go; r.onkeydown = e => { if (e.key === "Enter") go(); }; });
     const csv = orderEl.querySelector('[data-vf="csv"]'); if (csv) csv.onclick = exportCSV;
   }
   function exportCSV() {
     const q = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
     const rows = [["Tag", "Room", "Structure", "Vendor", "Quote", "Line", "Product", "Unit W", "Unit H", "RO W", "RO H", "MO W", "MO H", "Plan callout", "Status", "Flags"]];
-    for (const o of job.openings) rows.push([o.id, o.room, o.struct, o.order?.vendor, o.order?.quote, o.order?.line, o.order?.product || o.name, o.unit?.[0], o.unit?.[1], o.ro?.[0], o.ro?.[1], o.mo?.[0], o.mo?.[1], o.plan?.callout, o.status, o.flags.map(f => f.msg).join(" | ")]);
+    for (const o of OPS) rows.push([o.id, o.room, o.struct, o.order?.vendor, o.order?.quote, o.order?.line, o.order?.product || o.name, o.unit?.[0], o.unit?.[1], o.ro?.[0], o.ro?.[1], o.mo?.[0], o.mo?.[1], o.plan?.callout, o.status, o.flags.map(f => f.msg).join(" | ")]);
     const blob = new Blob([rows.map(r => r.map(q).join(",")).join("\n")], { type: "text/csv" });
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = job.job.slug + "-openings.csv"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }
@@ -782,7 +790,7 @@ export async function mountVerify(root, opts = {}) {
   on(sheetEl, "click", e => {
     if (e.target === sheetEl) { sheetEl.hidden = true; return; }
     const m = e.target.closest("[data-wm]"); if (m) { walkState.mode = m.dataset.wm; saveWalk(); sheetEl.querySelectorAll("[data-wm]").forEach(b => b.classList.toggle("on", b === m)); return; }
-    const is = e.target.closest("[data-issue]"); if (is) { sheetEl.hidden = true; select(job.openings.find(o => o.id === is.dataset.issue)); return; }
+    const is = e.target.closest("[data-issue]"); if (is) { sheetEl.hidden = true; select(OPS.find(o => o.id === is.dataset.issue)); return; }
     const b = e.target.closest("[data-ws]"); if (!b) return; const a = b.dataset.ws;
     if (a === "close" || a === "done") sheetEl.hidden = true;
     else if (a === "clear") { if (confirm("Clear all ✓ / ✗ results and notes for this job?")) { for (const k of Object.keys(walkState.results)) delete walkState.results[k]; walkState.i = 0; saveWalk(); try { store.clearAll(); } catch (e) { console.warn(e); } decorate(); openWalkSheet(false); } }
@@ -809,7 +817,7 @@ export async function mountVerify(root, opts = {}) {
     applyLayers(null);
     if (mode === "ro") flyPieces(o.lum, true, o.id + "ro");
     if (mode === "unit") flyPieces(o.un, true, o.id + "unit");
-    job.openings.forEach(p => p.tagEl && p.tagEl.classList.toggle("sel", p === o));
+    OPS.forEach(p => p.tagEl && p.tagEl.classList.toggle("sel", p === o));
     frameOpening(o);
   }
   function renderWalk(o, i, mode) {
@@ -883,7 +891,7 @@ export async function mountVerify(root, opts = {}) {
     if (tab !== "3d") return;
     for (const [k, t] of tweens) { const p = Math.min(1, (now - t.t0) / t.dur); t.fn(p); if (p >= 1) { tweens.delete(k); t.done && t.done(); } }
     controls.update(); frame++;
-    for (const o of job.openings) {
+    for (const o of OPS) {
       if (!o.tagObj) continue;
       o.g.getWorldPosition(tmp); const facing = camera.position.clone().sub(tmp).dot(o.n) > 0;
       if (frame % 12 === 0 && facing && !selected) { o.tagObj.getWorldPosition(tmp2); const dir = tmp2.clone().sub(camera.position), dist = dir.length(); occl.set(camera.position, dir.normalize()); occl.far = dist - .6; o.occluded = occl.intersectObjects(roofGroup.visible ? [wallGroup, roofGroup] : [wallGroup], true).length > 0; }
@@ -898,7 +906,7 @@ export async function mountVerify(root, opts = {}) {
 
   return {
     job, walkOrder: () => walkOrder.map(o => o.id), startWalk,
-    applyRemote(id, rec) { if (rec) walkState.results[id] = rec; else delete walkState.results[id]; decorate(); if (tab === "order") renderOrder(); }, select: (id) => select(job.openings.find(o => o.id === id)), overview, setTab,
+    applyRemote(id, rec) { if (rec) walkState.results[id] = rec; else delete walkState.results[id]; decorate(); if (tab === "order") renderOrder(); }, select: (id) => select(OPS.find(o => o.id === id)), overview, setTab,
     destroy() {
       renderer.setAnimationLoop(null); disposers.forEach(f => { try { f(); } catch (_) {} });
       scene.traverse(o => { if (o.geometry) o.geometry.dispose(); const m = o.material; if (m) (Array.isArray(m) ? m : [m]).forEach(x => { x.map && x.map.dispose(); x.dispose(); }); });
