@@ -142,7 +142,7 @@ export async function mountVerify(root, opts = {}) {
   root.innerHTML = `
   <div class="vf" data-vf-theme="${themeName}">
     <div class="vf-top">
-      <button class="vf-back" data-vf="close" aria-label="Back to Anchor">‹</button>
+      ${opts.onClose ? `<button class="vf-back" data-vf="close" aria-label="Back to Anchor">‹</button>` : ""}
       <div class="vf-brand"><img src="/brand/anchor-mark.png" alt="" onerror="this.style.display='none'"><div><b>OPENING VERIFIER</b><small>${esc(job.job.name)}</small></div></div>
       <div class="vf-tabs" role="tablist">
         <button class="on" data-vf-tab="3d" role="tab">3D</button>
@@ -152,6 +152,7 @@ export async function mountVerify(root, opts = {}) {
       <span class="vf-sync" data-vf-sync hidden></span>
       <div class="vf-tools" data-vf-3dtools>
         <button class="vf-btn gold" data-vf="walk">Walk site</button>
+        ${opts.share ? `<button class="vf-btn" data-vf="share">Share</button>` : ""}
         <button class="vf-btn" data-vf="list">List</button>
         <button class="vf-btn" data-vf="home">Overview</button>
         <button class="vf-btn" data-vf="top">Top</button>
@@ -716,7 +717,7 @@ export async function mountVerify(root, opts = {}) {
       </div>
       ${groups.map(({ ord, items }) => {
         const rows = items.filter(pass); if (!rows.length) return "";
-        return `<div class="vf-og"><div class="vf-oh">${ord ? `<b>${esc(ord.vendor)}</b><span>Quote #${esc(ord.quote)} · ${esc(ord.dealer)} · ${esc(ord.date)}${ord.leadTime ? " · lead " + esc(ord.leadTime) : ""}</span><em>$${ord.total.toLocaleString(undefined, { minimumFractionDigits: 2 })}</em>` : `<b>Not on these orders</b><span>On the plan but not on any order sheet.</span>`}</div>
+        return `<div class="vf-og"><div class="vf-oh">${ord ? `<b>${esc(ord.vendor)}</b><span>Quote #${esc(ord.quote)} · ${esc(ord.dealer)} · ${esc(ord.date)}${ord.leadTime ? " · lead " + esc(ord.leadTime) : ""}</span>${ord.total != null ? `<em>$${ord.total.toLocaleString(undefined, { minimumFractionDigits: 2 })}</em>` : ""}` : `<b>Not on these orders</b><span>On the plan but not on any order sheet.</span>`}</div>
         <div class="vf-otable"><div class="vf-tr th"><span>Line</span><span>Tag</span><span>Location / product</span><span>Unit</span><span>R.O.</span><span>M.O.</span><span>Plan callout</span><span>Status</span></div>
         ${rows.map(o => `<div class="vf-tr ${o.status}" data-oid="${esc(o.id)}" role="button" tabindex="0">
           <span class="mono">${esc(o.order ? o.order.line : "—")}</span>
@@ -760,6 +761,7 @@ export async function mountVerify(root, opts = {}) {
     else if (a === "tags") { showTags = !showTags; b.classList.toggle("on", showTags); }
     else if (a === "rules") $(".vf-modal").hidden = false;
     else if (a === "walk") openWalkSheet(false);
+    else if (a === "share") openShareSheet();
     else if (a === "closeRules") $(".vf-modal").hidden = true;
   });
   on($(".vf-modal"), "click", e => { if (e.target.classList.contains("vf-modal")) e.target.hidden = true; });
@@ -782,7 +784,7 @@ export async function mountVerify(root, opts = {}) {
       <div class="vf-wstats"><div class="ok"><b>${c.ok}</b><span>✓ right</span></div><div class="bad"><b>${c.bad}</b><span>✗ not right</span></div><div><b>${c.left}</b><span>not checked</span></div></div>
       ${issuesHTML()}
       <div class="vf-sbtns">
-        ${started ? `<button data-ws="clear" class="ghost">Clear results</button>` : ""}
+        ${started && store.canClear !== false ? `<button data-ws="clear" class="ghost">Clear results</button>` : ""}
         ${complete ? `${c.left ? `<button data-ws="resume" class="ghost2">Resume at ${esc(walkOrder[resumeAt].id)}</button>` : ""}<button data-ws="done" class="go">Done</button>` : `${started && resumeAt > 0 ? `<button data-ws="resume" class="ghost2">Resume at ${esc(walkOrder[resumeAt].id)}</button>` : ""}<button data-ws="start" class="go">Start walk ›</button>`}
       </div></div>`;
     sheetEl.hidden = false;
@@ -797,6 +799,36 @@ export async function mountVerify(root, opts = {}) {
     else if (a === "start") startWalk(0);
     else if (a === "resume") startWalk(walkState.i);
   });
+  /* ---------------- SHARE (owner only) ---------------- */
+  async function openShareSheet(action) {
+    sheetEl.innerHTML = `<div class="vf-scard"><div class="vf-shead"><h3>Share</h3><button class="x" data-sh="close" aria-label="Close">×</button></div><p class="vf-mute">Working…</p></div>`;
+    sheetEl.hidden = false;
+    let url = null, err = "";
+    try { url = action ? await opts.share[action]() : await opts.share.get(); } catch (e) { err = "Couldn't update the link. Check your connection and try again."; }
+    sheetEl.innerHTML = `<div class="vf-scard">
+      <div class="vf-shead"><h3>Share</h3><button class="x" data-sh="close" aria-label="Close">×</button></div>
+      ${err ? `<p class="vf-flag error">${esc(err)}</p>` : ""}
+      ${url ? `<p class="vf-mute">Anyone with this link can open the 3D model and the order sheet and walk the site, with no Anchor account. Their ✓ / ✗ and notes save to this job. Vendor dollar totals are hidden.</p>
+        <div class="vf-sharebox"><input readonly value="${esc(url)}" data-sh-url><button class="vf-btn gold" data-sh="copy">Copy</button></div>
+        <div class="vf-sbtns" style="margin-top:12px"><button data-sh="disable" class="ghost">Turn off link</button><button data-sh="regenerate" class="ghost2">New link</button></div>
+        <p class="vf-mute" style="margin-top:8px">New link stops the old one from working.</p>`
+      : `<p class="vf-mute">Sharing is off. Turn it on to get a link anyone can open, with no Anchor account. Vendor dollar totals stay hidden.</p>
+        <div class="vf-sbtns" style="margin-top:12px"><button data-sh="enable" class="go">Turn on link</button></div>`}
+    </div>`;
+  }
+  on(sheetEl, "click", async e => {
+    const b = e.target.closest("[data-sh]"); if (!b) return; const a = b.dataset.sh;
+    if (a === "close") { sheetEl.hidden = true; return; }
+    if (a === "copy") {
+      const i = sheetEl.querySelector("[data-sh-url]");
+      try { await navigator.clipboard.writeText(i.value); } catch (_) { i.select(); try { document.execCommand("copy"); } catch (_) {} }
+      b.textContent = "Copied ✓"; return;
+    }
+    if (a === "disable" && !confirm("Turn off the link? Anyone who has it won't be able to open it.")) return;
+    if (a === "regenerate" && !confirm("Make a new link? The old one will stop working.")) return;
+    if (a === "enable" || a === "disable" || a === "regenerate") openShareSheet(a);
+  });
+
   function startWalk(i) {
     sheetEl.hidden = true; walking = true; root.querySelector(".vf").classList.add("walking");
     panel.classList.remove("show"); list.classList.add("hide"); list.classList.remove("show");
