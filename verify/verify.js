@@ -152,14 +152,18 @@ export async function mountVerify(root, opts = {}) {
       <span class="vf-sync" data-vf-sync hidden></span>
       <div class="vf-tools" data-vf-3dtools>
         ${opts.initialView === "supplier" ? "" : `<button class="vf-btn gold" data-vf="walk">Walk site</button>`}
-        <button class="vf-btn${opts.initialView === "supplier" ? " gold" : ""}" data-vf="supplier">Supplier info<span class="vf-badge" data-sup-badge hidden></span></button>
-        ${opts.share ? `<button class="vf-btn" data-vf="share">Share</button>` : ""}
+        <button class="vf-btn${opts.initialView === "supplier" ? " gold" : ""}" data-vf="supplier"><span class="vf-lg">Supplier info</span><span class="vf-sm">Supplier</span><span class="vf-badge" data-sup-badge hidden></span></button>
         <button class="vf-btn" data-vf="list">List</button>
-        <button class="vf-btn" data-vf="home">Overview</button>
-        <button class="vf-btn" data-vf="top">Top</button>
-        <button class="vf-btn on" data-vf="roof">Roof</button>
-        <button class="vf-btn on" data-vf="tags">Tags</button>
-        <button class="vf-btn" data-vf="rules">Rules</button>
+        <button class="vf-btn vf-morebtn" data-vf="more" aria-haspopup="true" aria-expanded="false">More <i>▾</i></button>
+        <!-- desktop: inline buttons · phone: the More menu -->
+        <div class="vf-sec" role="menu">
+          ${opts.share ? `<button class="vf-btn" data-vf="share">Share</button>` : ""}
+          <button class="vf-btn" data-vf="home">Overview</button>
+          <button class="vf-btn" data-vf="top">Top view</button>
+          <button class="vf-btn on" data-vf="roof">Roof</button>
+          <button class="vf-btn on" data-vf="tags">Tags</button>
+          <button class="vf-btn" data-vf="rules">Rules</button>
+        </div>
       </div>
     </div>
     <div class="vf-stage">
@@ -571,6 +575,12 @@ export async function mountVerify(root, opts = {}) {
   function size() { const r = stage.getBoundingClientRect(); return { w: Math.max(1, r.width), h: Math.max(1, r.height) }; }
   function updateView() {
     const { w, h } = size();
+    if (walking && tab === "3d" && w <= 820) {
+      const card = walkEl.querySelector(".vf-wcard"), bar = walkEl.querySelector(".vf-wbar");
+      const tH = (card ? card.offsetHeight : 0) + 14, bH = (bar ? bar.offsetHeight : 0) + 14, F = h + tH + bH;
+      camera.aspect = w / F; camera.setViewOffset(w, F, 0, bH, w, h); camera.updateProjectionMatrix();
+      return { VH: F, fw: w - 16, fh: Math.max(80, h - tH - bH - 16) };
+    }
     if (walking && tab === "3d") { const ph = $(".vf-walk").offsetHeight + 26; camera.aspect = w / (h + ph); camera.setViewOffset(w, h + ph, 0, 0, w, h); camera.updateProjectionMatrix(); return { VH: h + ph, fw: w - 24, fh: h - ph - 30 }; }
     if (!selected || tab !== "3d") { camera.clearViewOffset(); camera.aspect = w / h; camera.updateProjectionMatrix(); return { VH: h, fw: w, fh: h }; }
     if (w > 820) { const pw = 384; camera.aspect = (w + pw) / h; camera.setViewOffset(w + pw, h, pw, 0, w, h); camera.updateProjectionMatrix(); return { VH: h, fw: w - pw - 24, fh: h - 110 }; }
@@ -756,8 +766,13 @@ export async function mountVerify(root, opts = {}) {
   $$("[data-vf-tab]").forEach(b => on(b, "click", () => setTab(b.dataset.vfTab)));
 
   /* ---------------- toolbar ---------------- */
+  const toolsEl = $("[data-vf-3dtools]"), moreBtn = $('[data-vf="more"]');
+  const setMore = (open) => { toolsEl.classList.toggle("more-open", open); moreBtn.setAttribute("aria-expanded", String(open)); };
   on(root, "click", e => {
-    const b = e.target.closest("[data-vf]"); if (!b) return; const a = b.dataset.vf;
+    const b = e.target.closest("[data-vf]");
+    if (toolsEl.classList.contains("more-open") && (!b || b.dataset.vf !== "more")) setMore(false);   // any other tap closes the menu
+    if (!b) return; const a = b.dataset.vf;
+    if (a === "more") { setMore(!toolsEl.classList.contains("more-open")); return; }
     if (a === "close") { if (opts.onClose) opts.onClose(); }
     else if (a === "list") {
       const wide = size().w > 820, opening = wide ? list.classList.contains("hide") : !list.classList.contains("show");
@@ -921,6 +936,7 @@ export async function mountVerify(root, opts = {}) {
     selected = o;
     Object.assign(L, { mo: mode === "mo", ro: mode === "ro", unit: mode === "unit" });
     renderWalk(o, i, mode);
+    updateView();
     applyLayers(null);
     if (mode === "ro") flyPieces(o.lum, true, o.id + "ro");
     if (mode === "unit") flyPieces(o.un, true, o.id + "unit");
@@ -932,23 +948,24 @@ export async function mountVerify(root, opts = {}) {
     const others = ["mo", "ro", "unit"].filter(k => k !== mode && sizeOf(o, k)).map(k => `${LBL[k]} ${pair(sizeOf(o, k))}`).join(" · ");
     const swapped = mode !== walkState.mode ? `<b>${o.struct === "frame" ? "Stick framed, showing the rough opening." : "No " + LBL[walkState.mode].toLowerCase() + " size, showing " + LBL[mode].toLowerCase() + "."}</b> ` : "";
     const flag = o.flags.find(f => f.sev !== "info");
-    walkEl.innerHTML = `
+    walkEl.innerHTML = `<div class="vf-wcard">
       <div class="vf-wprog">${walkOrder.map((p, j) => { const s = walkState.results[p.id]?.status || ""; return `<i class="${j === i ? "cur " : ""}${s}" data-wj="${j}"></i>`; }).join("")}</div>
-      <div class="vf-wtop"><span class="vf-tag ${o.status}">${esc(o.id)}</span><div class="vf-wname"><b>${esc(o.name)}</b><small>${esc(o.room)} · ${faceName(o.n)} · ${o.struct === "block" ? "CMU" : "wood frame"}</small></div><span class="vf-wcount">${i + 1}<small>/${walkOrder.length}</small></span></div>
+      <div class="vf-wtop"><span class="vf-tag ${o.status}">${esc(o.id)}</span><div class="vf-wname"><b>${esc(o.name)}</b><small>${esc(o.room)} · ${faceName(o.n)} · ${o.struct === "block" ? "CMU" : "wood frame"}</small></div><span class="vf-wcount">${i + 1}<small>/${walkOrder.length}</small></span><button data-w="end" class="vf-wend" aria-label="End walk">End</button></div>
       <div class="vf-wsize ${mode}"><div><small>${LBL[mode]} width</small><b>${frac(sz[0])}</b></div><div><small>${LBL[mode]} height</small><b>${frac(sz[1])}</b></div></div>
       <div class="vf-wsub">${swapped}${others}</div>
       ${flag ? `<div class="vf-wflag ${flag.sev}">⚠ ${esc(flag.msg)}</div>` : ""}
       ${r ? `<div class="vf-wres ${r.status}">${r.status === "ok" ? "✓ Already verified" : "✗ Marked not right"}${r.note ? ": " + esc(r.note) : ""}</div>` : ""}
+      </div><div class="vf-wbar">
       <div class="vf-wbtns"><button data-w="prev" class="nav" aria-label="Previous opening">‹</button><button data-w="bad" class="bad" aria-label="Not right">✗</button><button data-w="ok" class="ok" aria-label="Right, next">✓</button><button data-w="next" class="nav" aria-label="Skip to next">›</button></div>
-      <div class="vf-wfoot"><span>Clockwise · ${LBL[walkState.mode]}</span><button data-w="end">End walk</button></div>`;
+      <div class="vf-wfoot"><span>Clockwise · ${LBL[walkState.mode]}</span><button data-w="end">End walk</button></div></div>`;
   }
   function renderNote(o) {
     const r = walkState.results[o.id] || {};
-    walkEl.innerHTML = `
+    walkEl.innerHTML = `<div class="vf-wcard note">
       <div class="vf-wtop"><span class="vf-tag error">${esc(o.id)}</span><div class="vf-wname"><b>✗ What's wrong?</b><small>${esc(o.name)} · should be ${LBL[modeFor(o, walkState.mode)]} ${pair(sizeOf(o, modeFor(o, walkState.mode)))}</small></div></div>
       <textarea class="vf-wnote" rows="3" placeholder="e.g. M.O. 38 3/4 wide, head 1/2 low">${esc(r.note || "")}</textarea>
       <div class="vf-win"><input class="mw" inputmode="decimal" placeholder="Measured W (optional)" value="${esc(r.w || "")}"><input class="mh" inputmode="decimal" placeholder="Measured H" value="${esc(r.h || "")}"></div>
-      <div class="vf-wbtns two"><button data-w="cancel" class="nav">Cancel</button><button data-w="savebad" class="bad">Save ✗ &amp; next ›</button></div>`;
+      <div class="vf-wbtns two"><button data-w="cancel" class="nav">Cancel</button><button data-w="savebad" class="bad">Save ✗ &amp; next ›</button></div></div>`;
     setTimeout(() => { const t = walkEl.querySelector("textarea"); if (t) t.focus(); }, 50);
     updateView();
   }
