@@ -27926,7 +27926,7 @@ async function openVerifyShared(token, view) {
   const s = document.getElementById("verifyScreen");
   if (!s || _verifyOpening) return;
   _verifyShowScreen();
-  if (_verifyApp && _verifySlug === "v:" + token) { _verifyApp.setTab(view === "order" ? "order" : "3d"); return; }
+  if (_verifyApp && _verifySlug === "v:" + token) { _verifyApp.setTab(view === "order" ? "order" : "3d"); if (view === "supplier") _verifyApp.showSupplier(); return; }
   if (_verifyApp) { try { _verifyApp.destroy(); } catch (_) {} _verifyApp = null; }
   if (_verifyCtx && _verifyCtx.store) { try { _verifyCtx.store.dispose(); } catch (_) {} }
   _verifyOpening = true; _verifyEnsureCss();
@@ -27937,7 +27937,7 @@ async function openVerifyShared(token, view) {
     const store = _verifyMakeStore("v_" + token, _verifyRowsToResults(res.checks), _verifyShareTransport(token));
     const mod = await import("./verify/verify.js");
     const theme = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
-    _verifyApp = await mod.mountVerify(s, { jobData: res.data, store, theme, initialTab: view === "order" ? "order" : "3d" });
+    _verifyApp = await mod.mountVerify(s, { jobData: res.data, store, theme, initialTab: view === "order" ? "order" : "3d", initialView: view });
     _verifySlug = "v:" + token; _verifyCtx = { store };
     if (view === "walk") _verifyApp.startWalk(0);
   } catch (e) {
@@ -27958,7 +27958,7 @@ async function openVerify(slug, view) {
     return;
   }
   if (!slug) { try { await _verifyPicker(null); } catch (e) { _verifyMessage("Couldn't load your 3D models. Check your connection and try again."); } return; }
-  if (_verifyApp && _verifySlug === slug) { _verifyApp.setTab(view === "order" ? "order" : "3d"); return; }
+  if (_verifyApp && _verifySlug === slug) { _verifyApp.setTab(view === "order" ? "order" : "3d"); if (view === "supplier") _verifyApp.showSupplier(); return; }
   if (_verifyApp) { try { _verifyApp.destroy(); } catch (_) {} _verifyApp = null; }
   if (_verifyCtx && _verifyCtx.store) { try { _verifyCtx.store.dispose(); } catch (_) {} }
   _verifyOpening = true; _verifyEnsureCss();
@@ -27972,7 +27972,7 @@ async function openVerify(slug, view) {
     const store = _verifyMakeStore(vj.id, _verifyRowsToResults(checks), _verifyOwnerTransport(vj.id));
     const mod = await import("./verify/verify.js");
     const theme = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
-    _verifyApp = await mod.mountVerify(s, { jobData: vj.data, store, theme, initialTab: view === "order" ? "order" : "3d", onClose: closeVerify, share: _verifyOwnerShare(vj.id) });
+    _verifyApp = await mod.mountVerify(s, { jobData: vj.data, store, theme, initialTab: view === "order" ? "order" : "3d", initialView: view, onClose: closeVerify, share: _verifyOwnerShare(vj.id) });
     _verifySlug = slug; _verifyCtx = { id: vj.id, store };
     if (view === "walk") _verifyApp.startWalk(0);
     try { window.track("verify_opened", {}); } catch (_) {}
@@ -27994,9 +27994,9 @@ function closeVerify() {
 }
 function handleVerifyHashRoute() {
   const h = window.location.hash || "";
-  const v = h.match(/^#\/v\/([A-Za-z0-9_-]{24,64})(?:\/(order|walk))?$/);
+  const v = h.match(/^#\/v\/([A-Za-z0-9_-]{24,64})(?:\/(order|walk|supplier))?$/);
   if (v) { openVerifyShared(v[1], v[2] || null); return; }
-  const m = h.match(/^#\/verify(?:\/([a-z0-9-]+))?(?:\/(order|walk))?$/);
+  const m = h.match(/^#\/verify(?:\/([a-z0-9-]+))?(?:\/(order|walk|supplier))?$/);
   if (m) openVerify(m[1] || null, m[2] || null);
   else if (!document.getElementById("verifyScreen")?.classList.contains("hidden")) closeVerify();
 }
