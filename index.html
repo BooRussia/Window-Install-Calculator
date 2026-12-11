@@ -10489,6 +10489,8 @@
             </div>
           </div>
         </div>
+        <!-- 3D Verify models on this account (verify_jobs), linked to a job or not -->
+        <div id="dashVerifyModels" class="hidden mb-5"></div>
         <div id="dashJobsGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4"></div>
         <!-- CMP-1: floating comparison bar — appears when 2+ jobs are selected via
              the per-card "Compare" toggle, and opens the (intact) compareModal. -->
@@ -24337,9 +24339,63 @@ function renderDashCrewsPanel(jobs) {
 }
 
 
+// 3D models section on the Jobs view. Models live in verify_jobs (owner-only RLS),
+// not in the jobs list, so a model with no linked job would otherwise be unreachable.
+let _dashVerifyRows = null, _dashVerifyAt = 0, _dashVerifyBusy = false;
+function _paintDashVerifyModels() {
+  const el = document.getElementById("dashVerifyModels");
+  if (!el) return;
+  const q = (document.getElementById("dashJobSearch")?.value || "").trim().toLowerCase();
+  const jobs = (typeof loadJobs === "function" ? loadJobs() : []) || [];
+  const jobName = (id) => { const j = id && jobs.find(x => String(x.id) === String(id)); return j ? (j.customerName || j.name || "a job") : null; };
+  let rows = (_dashVerifyRows || []);
+  if (q) rows = rows.filter(r => `${r.name || ""} ${r.address || ""} ${r.slug}`.toLowerCase().includes(q));
+  if (!rows.length) { el.classList.add("hidden"); el.innerHTML = ""; return; }
+  el.innerHTML = `
+    <div class="flex items-center gap-2 mb-2">
+      <span class="text-[11px] uppercase tracking-[0.16em] text-[#c9a558] font-bold">3D models</span>
+      <span class="text-[11px] text-slate-500 font-semibold">${rows.length}</span>
+    </div>
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">${rows.map(r => {
+      const linked = jobName(r.job_id);
+      return `<div class="card rounded-xl px-4 py-3 border border-[#b58f4a]/35">
+        <div class="flex items-start gap-3">
+          <div class="shrink-0 w-9 h-9 rounded-lg grid place-items-center bg-[#b58f4a]/15 text-[#c9a558] font-extrabold text-[11px]">3D</div>
+          <div class="min-w-0 flex-1">
+            <div class="text-sm text-slate-100 font-bold truncate">${escHtml(r.name || r.slug)}</div>
+            ${r.address ? `<div class="text-[11px] text-slate-400 mt-0.5 font-medium truncate">${escHtml(r.address)}</div>` : ""}
+            <div class="text-[11px] mt-0.5 font-medium ${linked ? "text-slate-500" : "text-amber-300/80"}">${linked ? "Linked to " + escHtml(linked) : r.job_id ? "Linked to a job" : "Not linked to a job yet"}</div>
+          </div>
+        </div>
+        <div class="flex gap-2 mt-3">
+          <button type="button" data-verify-link="${escHtml(r.slug)}" class="flex-1 rounded-lg px-3 py-2 text-[12px] font-bold bg-[#b58f4a] text-slate-950 hover:bg-[#c9a558]">Open 3D</button>
+          <button type="button" data-verify-link="${escHtml(r.slug)}" data-verify-view="supplier" class="flex-1 rounded-lg px-3 py-2 text-[12px] font-bold text-[#c9a558] border border-[#b58f4a]/45 hover:border-[#c9a558]">Supplier info</button>
+        </div>
+      </div>`;
+    }).join("")}</div>`;
+  el.classList.remove("hidden");
+}
+async function renderDashVerifyModels(force) {
+  const el = document.getElementById("dashVerifyModels");
+  if (!el) return;
+  if (typeof sb === "undefined" || !sb || typeof currentUser === "undefined" || !currentUser) { el.classList.add("hidden"); return; }
+  if (_dashVerifyRows && _dashVerifyRows._uid === currentUser.id && !force && Date.now() - _dashVerifyAt < 60000) { _paintDashVerifyModels(); return; }
+  if (_dashVerifyBusy) return;
+  _dashVerifyBusy = true;
+  try {
+    const { data, error } = await sb.from("verify_jobs").select("id,slug,job_id,updated_at,name:data->job->>name,address:data->job->>address")
+      .eq("user_id", currentUser.id).order("updated_at", { ascending: false });
+    if (error) throw error;
+    _dashVerifyRows = data || []; _dashVerifyRows._uid = currentUser.id; _dashVerifyAt = Date.now();
+  } catch (e) { console.warn("[verify] models list", e); }
+  finally { _dashVerifyBusy = false; }
+  _paintDashVerifyModels();
+}
+
 function renderDashJobs(jobs) {
   const grid = document.getElementById("dashJobsGrid");
   if (!grid) return;
+  try { renderDashVerifyModels(); } catch (_) {}
   renderDashJobsChips(jobs || loadJobs());
   // Teams T3b: tell accounts that HAVE crews that they can search by one. Solo
   // accounts keep the original placeholder — no hint for something they can't use.
@@ -27950,7 +28006,7 @@ async function openVerify(slug, view) {
   if (!s || _verifyOpening) return;
   slug = /^[a-z0-9-]{1,80}$/.test(slug || "") ? slug : null;
   _verifyShowScreen();
-  const target = VERIFY_HASH + (slug ? "/" + slug + (view === "order" ? "/order" : "") : "");
+  const target = VERIFY_HASH + (slug ? "/" + slug + (view === "order" || view === "supplier" ? "/" + view : "") : "");
   if (window.location.hash !== target) { try { history.pushState({ verify: slug }, "", target); } catch (_) {} }
   if (!sb || !currentUser) {
     if (_verifyApp) { try { _verifyApp.destroy(); } catch (_) {} _verifyApp = null; _verifySlug = null; }
@@ -28004,7 +28060,7 @@ window.addEventListener("hashchange", handleVerifyHashRoute);
 document.addEventListener("click", async (e) => {
   if (!e.target.closest) return;
   const b = e.target.closest("[data-verify-link]");
-  if (b) { e.preventDefault(); openVerify(b.getAttribute("data-verify-link") || null); return; }
+  if (b) { e.preventDefault(); openVerify(b.getAttribute("data-verify-link") || null, b.getAttribute("data-verify-view") || null); return; }
   const j = e.target.closest("[data-verify-job]");
   if (j) { e.preventDefault(); openVerifyForJob(j.getAttribute("data-verify-job")); return; }
   if (e.target.closest("[data-verify-close]")) { e.preventDefault(); closeVerify(); return; }
@@ -28012,6 +28068,7 @@ document.addEventListener("click", async (e) => {
   if (l) {
     e.preventDefault();
     const { error } = await sb.from("verify_jobs").update({ job_id: l.getAttribute("data-verify-jobid"), updated_at: new Date().toISOString() }).eq("id", l.getAttribute("data-verify-linkjob"));
+    _dashVerifyAt = 0;
     if (error) { toast("Couldn't link the model — try again"); return; }
     openVerifyForJob(l.getAttribute("data-verify-jobid"));
   }
