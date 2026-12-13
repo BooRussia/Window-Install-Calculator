@@ -10489,6 +10489,7 @@
             </div>
           </div>
         </div>
+        <button type="button" data-verify-link="" class="mb-4 rounded-xl px-4 py-3 text-sm font-bold border border-[#c9a558]/40 text-[#c9a558]">3D quotes ↗</button>
         <!-- 3D Verify models on this account (verify_jobs), linked to a job or not -->
         <div id="dashVerifyModels" class="hidden mb-5"></div>
         <div id="dashJobsGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4"></div>
@@ -15160,9 +15161,8 @@ function mergeData(base, override) {
 let DATA = loadData();
 // Build a fresh STATE from DATA's job defaults + any persisted working state.
 // A function so it can be rebuilt after a cloud sync re-populates DATA.
-function buildState() {
+function buildState(persisted = loadState()) {
   const jd = DATA.config.jobDefaults || {};
-  const persisted = loadState();
   // Old saved states may store swingDoors as the legacy {single,double,withFlashing}
   // object — normalize to the per-door array form (migrates transparently).
   const swingDoors = normalizeSwingDoors(persisted.swingDoors);
@@ -16018,7 +16018,7 @@ function trimDisplayName() {
 // splitting `fallbackLF` by `shares` {head,jamb,sill} (a typical-window ratio).
 // Sliders/bifolds are excluded — trim follows windows, same as totalLF.
 function splitTrimLF(openings, fallbackLF, shares) {
-  const wins = Array.isArray(openings) ? openings.filter(o => o && !o.isSlider && !o.isBifold) : [];
+  const wins = Array.isArray(openings) ? openings.filter(o => o && !o.isSlider && !o.isBifold && !o.isSwing) : [];
   if (wins.length) {
     let headLF = 0, jambLF = 0;
     for (const o of wins) {
@@ -16739,6 +16739,7 @@ function calculate() {
     if (item.id === "wood_bucking") {
       if (STATE.houseType !== "Block Framed") return; // bucking is block-framed only
       if (!buckingIncluded()) return;                 // already bucked on site — skip it
+      if (STATE.buckList?.openings?.length && STATE.buckList.openings.every(o=>o.noBuck)) return;
       if (STATE.buckList && buckListBoardCount(STATE.buckList) > 0) {
         // Repeating floors: the cut list is a ONE-floor snapshot. Scale its
         // boards — and the door footage it covers — by the floor multiplier so
@@ -19087,7 +19088,7 @@ function renderMaterialsToggle() {
       const c = (tb && tb.comp) ? tb.comp : { headLF: 0, jambLF: 0, sillLF: 0 };
       const rateOf = tb ? tb.rateOf : () => sel.price;
       const hasOpenings = !!(STATE.buckList && Array.isArray(STATE.buckList.openings)
-        && STATE.buckList.openings.some(o => o && !o.isSlider && !o.isBifold));
+        && STATE.buckList.openings.some(o => o && !o.isSlider && !o.isBifold && !o.isSwing));
       const compSel = (comp, dim, val) => {
         const opts = dim === "type"
           ? (tc.types || []).map(t => `<option value="${escHtml(t.id)}"${t.id === val ? " selected" : ""}>${escHtml(t.name)}</option>`).join("")
@@ -27876,7 +27877,7 @@ async function openVerifyForJob(jobId) {
 // (anchor_verify_pending_<id>) so a dead spot on site loses nothing; the queue drains on
 // each save, on reconnect and the next time the job is opened.
 // Public-link calls go straight to PostgREST with the anon key — the public route
-// never loads the Supabase client. Only the two verify_share_* functions are reachable.
+// never loads the Supabase client. Order confirmations use a separate RPC from site checks.
 async function _verifyRpc(fn, args) {
   const r = await fetch(SUPABASE_URL + "/rest/v1/rpc/" + fn, {
     method: "POST",
@@ -28008,7 +28009,9 @@ async function openVerifyShared(token, view) {
     const store = _verifyMakeStore("v_" + token, _verifyRowsToResults(res.checks), _verifyShareTransport(token));
     const mod = await import("./verify/verify.js");
     const theme = _verifyTheme();
-    _verifyApp = await mod.mountVerify(s, { jobData: res.data, store, theme, initialTab: view === "order" ? "order" : "3d", initialView: view, onSunMode: _verifySunMode, resume: _verifyTakeResume() });
+    _verifyApp = await mod.mountVerify(s, { jobData: res.data, store, theme,
+      reviews: res.reviews, saveReview: args => _verifyRpc("verify_review_set", { ...args, p_token: token }),
+      initialTab: view === "order" ? "order" : "3d", initialView: view, onSunMode: _verifySunMode, resume: _verifyTakeResume() });
     _verifySlug = "v:" + token; _verifyCtx = { store };
     if (view === "walk") _verifyApp.startWalk(0);
   } catch (e) {
@@ -28016,6 +28019,94 @@ async function openVerifyShared(token, view) {
     _verifyMessage("Couldn't load the 3D verifier. Check your connection and try again.", true);
   } finally { _verifyOpening = false; }
 }
+// The owner verifier can run the real calculator without rendering the rail,
+// replacing an unrelated draft, or publishing a price to the shared model.
+function verifyQuoteBridge(jobId, userId) {
+  function check() {
+    if (!currentUser || currentUser.id !== userId || isCrewAccount() || isAccountLapsed())
+      throw new Error("Sign in with calculator access to open Workshop.");
+  }
+  // Anchor pricing helpers read STATE. Scope it strictly to a synchronous
+  // calculation, including on failure. File/network work happens outside it.
+  function scoped(state,fn) {
+    check();
+    const previous = STATE;
+    try { STATE = state; return fn(); }
+    finally { STATE = previous; }
+  }
+  return {
+    check,
+    setup() {
+      check();
+      const linked = jobId && loadJobs().find(j=>j.id === jobId);
+      const saved = linked ? scoped(buildState({}),()=>{ applyJobToState(clone(linked),false); return STATE; }) : null;
+      return {
+        saved, savedPrice:linked?.sellingPrice, defaults:buildState({}),
+        choices:{ manufacturer:DATA.manufacturers, application:DATA.applicationTypes,
+          constructionType:DATA.constructionTypes, houseType:DATA.houseTypes, impact:DATA.impactOptions }
+      };
+    },
+    async read(files,progress) {
+      check();
+      if (files.some(f=>!/\.(pdf|jpg|jpeg|png|webp|txt)$/i.test(f.name)) ||
+          (files.length>1 && files.some(f=>/\.txt$/i.test(f.name)))) throw new Error("Choose PDF or image files, or one Anchor text file.");
+      const reader = { progress };
+      const text = files.length === 1 && /\.txt$/i.test(files[0].name) ? await files[0].text()
+        : await handlePlanUpload(files,"workshop",reader);
+      check();
+      if (!text) throw new Error(reader.error || "No openings found. Try the schedule sheets.");
+      const rows = parseOpenings(text);
+      if (!rows.length || rows.length !== (text.match(/^\s*OPENING\s*\|/gim)||[]).length)
+        throw new Error("Could not read all dimensions. Check the opening rows and try again.");
+      for (const row of rows) {
+        if ((row.isSlider || row.isBifold) && !row.panels) row.panels=schedulePanels(row);
+      }
+      return { rows, manufacturer:matchManufacturer(parseGrokResponse(text).manufacturerRaw), approvals:parsePlanApprovals(text) };
+    },
+    price(settings,rows) {
+      return scoped({...settings},()=>{
+        if (rows) {
+          const inputs = rows.map(o=>({
+            ...o,
+            width:masonryFromRaw(o.rawWidth,o.dimType),
+            height:masonryFromRaw(o.rawHeight,o.dimType)
+          }));
+          if (!inputs.length || inputs.some(o=>!Number.isFinite(o.width) || !Number.isFinite(o.height)
+            || o.width<=0 || o.height<=0 || o.width>2400 || o.height>2400 || !Number.isInteger(o.qty) || o.qty<1)
+            || inputs.reduce((n,o)=>n+o.qty,0)>5000)
+            throw new Error("Check the dimensions and quantities. Use positive inches and up to 5,000 openings.");
+          const swings = inputs.filter(o=>o.isSwing).flatMap(o=>Array.from({length:o.qty},()=>({
+            leaf:o.panels===2 ? "double" : "single", flashing:o.flashing !== false
+          })));
+          Object.assign(STATE,scheduleTakeoff(inputs),{swingDoors:swings});
+        }
+        STATE.marginOverride = clampMarginPct(STATE.marginOverride);
+        const result = calculate(), items = materialsNeededEntries(result).filter(e=>!e.excluded);
+        const stock = result.rows.some(r=>r.fromBuckList) ? STATE.buckList : null;
+        if (![result.totalCost,result.profit,result.sellingPrice].every(Number.isFinite))
+          throw new Error("Check the account rates before quoting this job.");
+        return {
+          result, state:STATE, stock, lumber:buckLumberName(), yard:buckYardOrderString(stock), floors:floorMult(),
+          procurement:materialsNeededTotal(items), materials:items.map(e=>({
+            label:e.trimPart?.label || e.row.name, cost:materialsEntryCost(e),
+            qty:e.buckList ? buckYardOrderString(e.buckList) : e.proc ? e.proc.packs+" "+e.proc.packLabel : ""
+          }))
+        };
+      });
+    },
+    open(state) {
+      check();
+      if (!confirm("Continue in Anchor? This replaces the working calculator draft. Saved quotes stay unchanged until you save.")) return;
+      clearTimeout(_draftSaveTimer);
+      closeVerify(); closeDashboard({skipHist:true});
+      STATE = clone(state);
+      clearAllAiFilled(); bindControls(); renderSlidingDoors(); renderBifoldDoors();
+      renderExtraFloors(); updateHighRiseVisibility(); renderPlanApprovals(); render();
+      window.scrollTo(0,0);
+    }
+  };
+}
+
 async function openVerify(slug, view) {
   const s = document.getElementById("verifyScreen");
   if (!s || _verifyOpening) return;
@@ -28028,7 +28119,37 @@ async function openVerify(slug, view) {
     _verifyMessage('<div style="font:400 22px Anton,Impact,sans-serif;letter-spacing:.06em;color:#C9A558">3D OPENING VERIFIER</div><p style="margin-top:8px">Sign in to open your job models and walk-the-site results.</p><button type="button" onclick="closeVerify();openAuth(\'login\')" style="margin-top:14px;background:#C9A558;color:#0b1020;font-weight:700;border-radius:999px;padding:10px 22px">Sign in</button>');
     return;
   }
-  if (!slug) { try { await _verifyPicker(null); } catch (e) { _verifyMessage("Couldn't load your 3D models. Check your connection and try again."); } return; }
+  if (!slug) {
+    _verifyOpening=true;
+    try {
+      _verifyApp?.destroy(); _verifyApp=null; _verifySlug=null;
+      _verifyCtx?.store?.dispose(); _verifyCtx=null;
+      _verifyEnsureCss();
+      const owner=currentUser.id;
+      s.innerHTML='<div style="padding:32px;color:white">Opening 3D quotes…</div>';
+      const [{showDashboard},{data,error}]=await Promise.all([
+        import("./verify/dashboard.js"),
+        sb.from("verify_jobs").select("id,slug,data,verify_checks(opening_id,status)").eq("user_id",owner).order("updated_at",{ascending:false})
+      ]);
+      if(error) throw error;
+      if(currentUser?.id!==owner || s.classList.contains("hidden")) return;
+      const entries=(data||[]).map(row=>({id:row.id,slug:row.slug,remote:true,data:row.data,
+        results:Object.fromEntries((row.verify_checks||[]).map(c=>[c.opening_id,c]))}));
+      _verifyApp=await showDashboard(s,{scope:owner,entries,theme:_verifyTheme(),close:closeVerify,
+        workshop:!isCrewAccount() && !isAccountLapsed() ? verifyQuoteBridge(null,owner) : null,
+        saveModel:!isCrewAccount() && !isAccountLapsed() ? async model=>{
+          if(currentUser?.id!==owner || isCrewAccount() || isAccountLapsed()) throw new Error("Sign in as the job owner to import a model.");
+          const {data:row,error}=await sb.from("verify_jobs")
+            .insert({user_id:owner,slug:model.job.slug,data:model}).select("id,slug,data").single();
+          if(error) throw new Error(error.code==="23505" ? "This model already exists in your account. Open the existing job to keep its walk results." : "Could not save this model to your account. Check your connection and try again.");
+          _dashVerifyRows=null;
+          return {...row,remote:true,results:{}};
+        } : null,
+        onOpen:entry=>openVerify(entry.slug)});
+    } catch(e) { console.error("[verify] dashboard",e); _verifyMessage("Could not open 3D quotes. Check your connection and device storage."); }
+    finally { _verifyOpening=false; }
+    return;
+  }
   if (_verifyApp && _verifySlug === slug) { _verifyApp.setTab(view === "order" ? "order" : "3d"); if (view === "supplier") _verifyApp.showSupplier(); return; }
   if (_verifyApp) { try { _verifyApp.destroy(); } catch (_) {} _verifyApp = null; }
   if (_verifyCtx && _verifyCtx.store) { try { _verifyCtx.store.dispose(); } catch (_) {} }
@@ -28040,10 +28161,22 @@ async function openVerify(slug, view) {
     if (!vj) { _verifyMessage("No 3D model called <b>" + escHtml(slug) + "</b> on your account."); return; }
     const { data: checks, error: cErr } = await sb.from("verify_checks").select("opening_id,status,mode,note,measured_w,measured_h,tags,updated_at").eq("verify_id", vj.id);
     if (cErr) throw cErr;
+    const { data: reviews, error: reviewError } = await sb.rpc("verify_review_list", { p_verify_id: vj.id });
+    const saveReview = async args => {
+      const { data, error } = await sb.rpc("verify_review_set", { ...args, p_verify_id: vj.id });
+      if (error) throw error;
+      return data;
+    };
     const store = _verifyMakeStore(vj.id, _verifyRowsToResults(checks), _verifyOwnerTransport(vj.id));
     const mod = await import("./verify/verify.js");
     const theme = _verifyTheme();
-    _verifyApp = await mod.mountVerify(s, { jobData: vj.data, store, theme, initialTab: view === "order" ? "order" : "3d", initialView: view, onClose: closeVerify, share: _verifyOwnerShare(vj.id), onSunMode: _verifySunMode, resume: _verifyTakeResume() });
+    const workshop = !isCrewAccount() && !isAccountLapsed() && view !== "supplier"
+      ? verifyQuoteBridge(vj.job_id,currentUser.id) : null;
+    const library = workshop ? await (await import("./verify/dashboard.js")).jobLibrary(currentUser.id,vj.id,()=>{
+      history.replaceState({verify:null},"",VERIFY_HASH);
+      return openVerify(null);
+    }) : null;
+    _verifyApp = await mod.mountVerify(s, { jobData: vj.data, store, theme, workshop, library, reviews: reviewError ? null : reviews, saveReview, initialTab: view === "order" ? "order" : "3d", initialView: view, onClose: closeVerify, share: _verifyOwnerShare(vj.id), onSunMode: _verifySunMode, resume: _verifyTakeResume() });
     _verifySlug = slug; _verifyCtx = { id: vj.id, store };
     if (view === "walk") _verifyApp.startWalk(0);
     try { window.track("verify_opened", {}); } catch (_) {}
@@ -31375,7 +31508,7 @@ async function flushDraftToCloud() {
 
 // Pure STATE assignment from a job object — no UI side effects. Shared by
 // loadJob (UI load) and dashGenerateDoc (silent, for dashboard doc downloads).
-function applyJobToState(j) {
+function applyJobToState(j, syncControls = true) {
   STATE.manufacturer = j.manufacturer;
   STATE.application = j.application;
   STATE.houseType = j.houseType;
@@ -31400,9 +31533,9 @@ function applyJobToState(j) {
   STATE.highRise = j.highRise != null ? !!j.highRise
     : !!(j.likeFloors || (Array.isArray(j.extraFloors) && j.extraFloors.length) || j.swingStageEnabled
          || (parseFloat(j.storageMonthlyCost) || 0) > 0);
-  if (typeof updateHighRiseVisibility === "function") updateHighRiseVisibility();
+  if (syncControls && typeof updateHighRiseVisibility === "function") updateHighRiseVisibility();
   STATE.extraFloors = Array.isArray(j.extraFloors) ? clone(j.extraFloors) : [];
-  if (typeof renderExtraFloors === "function") renderExtraFloors();
+  if (syncControls && typeof renderExtraFloors === "function") renderExtraFloors();
   STATE.swingStageEnabled = !!j.swingStageEnabled;
   STATE._swingStageWanted = false;   // FLR-10: clear the session stash on job load so a prior job's swing-stage intent can't leak onto this one
   STATE.swingStageDays = j.swingStageDays || "3";
@@ -38180,22 +38313,29 @@ function mergePlanExtractions(texts) {
 }
 
 let _planUploadBusy = false;
-async function handlePlanUpload(files, source) {
+// A verifier read uses the same PDF handling, credit checks and extraction.
+// Return text to that private quote without touching the calculator controls.
+async function handlePlanUpload(files, source, reader = null) {
   files = Array.isArray(files) ? files : (files ? [files] : []);
   if (!files.length) return;
-  if (_planUploadBusy) return;                       // guard against any double-fire
-  if (!sb || !currentUser) { toast("Sign in to use AI plan reading"); try { openAuth("login"); } catch (_) {} return; }
+  if (_planUploadBusy) {
+    if (reader) throw new Error("Another schedule is still being read.");
+    return;
+  }
+  if (!sb || !currentUser) { if (reader) throw new Error("Sign in to read a schedule."); toast("Sign in to use AI plan reading"); try { openAuth("login"); } catch (_) {} return; }
   let totalSize = 0; for (const f of files) totalSize += (f.size || 0);
-  if (totalSize > 60 * 1024 * 1024) { toast("Those files are too large — upload just the schedule sheets."); return; }
+  if (totalSize > 60 * 1024 * 1024) { if (reader) throw new Error("Choose schedule sheets under 60 MB total."); toast("Those files are too large — upload just the schedule sheets."); return; }
   _planUploadBusy = true;
   const usingRail = source !== "buck";          // read flow = rail button; buck flow = modal status
-  const fileInput = document.getElementById(usingRail ? "readPlanFile" : "buckPlanFile");
+  const fileInput = !reader && document.getElementById(usingRail ? "readPlanFile" : "buckPlanFile");
   if (fileInput) fileInput.disabled = true;
   const setBusy = (m, pct) => {
+    if (reader) return reader.progress(m);
     if (usingRail) setRailUploadBusy(true, m, pct);
     else setPlanUploadStatus("buckPlanUploadStatus", m, "busy");
   };
   const setErr = (m, dbg) => {
+    if (reader) { reader.error = m; return; }
     if (usingRail) showPlanError(m, dbg);
     else { setPlanUploadStatus("buckPlanUploadStatus", m, "error"); if (dbg) console.log("[plan] debug", dbg); }
   };
@@ -38210,6 +38350,7 @@ async function handlePlanUpload(files, source) {
         const { text, pages } = await pdfToText(files[0]);
         if (looksLikeDealerQuote(text)) {
           const extracted = parseDealerQuoteToExtraction(text);
+          if (reader && extracted) return extracted;
           if (extracted && applyFullExtraction(extracted, source)) {
             if (!usingRail) setPlanUploadStatus("buckPlanUploadStatus", "Done — dealer quote was read.", "ok");
             toast("Dealer quote read — openings filled from the order lines.");
@@ -38230,6 +38371,7 @@ async function handlePlanUpload(files, source) {
     // Pre-flight: don't fire a doomed AI request when the user is out of reads.
     // (Dealer-quote path above is free and already returned on success.)
     if (typeof getAiReadsRemaining === "function" && getAiReadsRemaining() <= 0) {
+      if (reader) return setErr("No AI reads remaining. You can still enter openings manually.");
       try { showUpsellModal("ai_reads_exhausted"); } catch (_) { toast("You're out of AI plan reads this month — upgrade for more."); }
       return;
     }
@@ -38257,6 +38399,7 @@ async function handlePlanUpload(files, source) {
     }
     if (!allImages.length) { setErr("Couldn't read those files — try clearer copies."); return; }
     const truncated = detectedPages > MAX_PLAN_PAGES;
+    if (reader && truncated) return setErr("Choose only the schedule sheets, up to "+MAX_PLAN_PAGES+" pages.");
     if (truncated) {
       // Up-front alert: the upload is bigger than the cap. We read the first
       // MAX_PLAN_PAGES; give a self-serve next step, not an "admin" that solo users lack.
@@ -38278,7 +38421,7 @@ async function handlePlanUpload(files, source) {
       const remaining = getAiReadsRemaining();
       if (remaining !== Infinity && remaining < creditsNeeded) {
         setErr(`This ${allImages.length}-page plan needs ${creditsNeeded} AI reads (1 per ${PLAN_CHUNK_SIZE} pages) — you have ${remaining} left. Upgrade, or upload just the schedule sheets.`);
-        try { showUpsellModal("ai_reads_exhausted"); } catch (_) {}
+        if (!reader) try { showUpsellModal("ai_reads_exhausted"); } catch (_) {}
         return;
       }
     }
@@ -38287,12 +38430,13 @@ async function handlePlanUpload(files, source) {
     if (!adminUser && creditsNeeded > 1) {
       const rem = getAiReadsRemaining();
       if (rem !== Infinity && !confirm(`This ${allImages.length}-page plan uses ${creditsNeeded} of your ${rem} AI reads (1 per ${PLAN_CHUNK_SIZE} pages). Read it now?`)) {
+        if (reader) return setErr("Read canceled.");
         if (!usingRail) setPlanUploadStatus("buckPlanUploadStatus", "");   // review fix: the finally only self-heals the rail — clear the buck spinner on decline
         else setRailUploadBusy(false);
         return;
       }
     }
-    if (usingRail) toast("Reading your plan" + (files.length > 1 ? "s" : "") + " with AI — " + (chunks.length > 1 ? "large plans can take a few minutes…" : "up to a minute…"));
+    if (!reader && usingRail) toast("Reading your plan" + (files.length > 1 ? "s" : "") + " with AI — " + (chunks.length > 1 ? "large plans can take a few minutes…" : "up to a minute…"));
 
     const texts = new Array(chunks.length).fill(null);
     let okChunks = 0, failChunks = 0, hitCap = false, lastFail = null;
@@ -38330,7 +38474,7 @@ async function handlePlanUpload(files, source) {
       if (cap !== Infinity) { getEntitlements().aiExtractionsUsedThisCycle = cap; saveData(DATA); renderAiReadsMeter(); }
     }
     if (!okChunks) {
-      if (hitCap) { setErr("You've used all your AI plan reads for this billing cycle."); try { showUpsellModal("ai_reads_exhausted"); } catch (_) {} }
+      if (hitCap) { setErr("You've used all your AI plan reads for this billing cycle."); if (!reader) try { showUpsellModal("ai_reads_exhausted"); } catch (_) {} }
       else setErr((lastFail && lastFail.msg) || "Couldn't read that plan — try clearer pages, or just the schedule sheets.", lastFail && lastFail.debug);
       return;
     }
@@ -38351,6 +38495,10 @@ async function handlePlanUpload(files, source) {
 
     const mergedText = mergePlanExtractions(texts.filter(Boolean));
     setBusy("Finishing your quote…", 96);
+    if (reader) {
+      if (failChunks || texts.some(t=>!t?.trim())) return setErr("Only part of the schedule was read. The estimate has not changed. Retry with the schedule sheets.");
+      return mergedText;
+    }
     const ok = applyFullExtraction(mergedText, source);   // fills the calc + toasts a summary
     if (!ok) {
       const rem = !adminUser ? getAiReadsRemaining() : Infinity;
@@ -38388,7 +38536,7 @@ async function handlePlanUpload(files, source) {
   } finally {
     _planUploadBusy = false;
     if (fileInput) fileInput.disabled = false;
-    if (usingRail) setRailUploadBusy(false);
+    if (!reader && usingRail) setRailUploadBusy(false);
   }
 }
 
@@ -39510,6 +39658,30 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) voiceStopSpeaking();
 });
 
+// Both the calculator and the verifier use these dimensions, panel fallbacks
+// and one-decimal window perimeter. Only bucked frames contribute cuts.
+function schedulePanels(o) {
+  const cfg = o.isBifold ? DATA.config.bifoldDoors : DATA.config.slidingDoors;
+  const width = cfg?.defaultPanelWidthIn || (o.isBifold ? 32 : 36);
+  return o.panels || Math.max(2,Math.min(o.isBifold ? 10 : 8,Math.round((o.width||0)/width) || (o.isBifold ? 3 : 2)));
+}
+function scheduleTakeoff(openings) {
+  const windows = openings.filter(o => !o.isSlider && !o.isBifold && !o.isSwing);
+  const count = windows.reduce((s,o) => s+o.qty,0);
+  const lfInches = windows.reduce((s,o) => s+o.qty*2*(o.width+o.height),0);
+  const lf = Math.round((lfInches/12)*10)/10;
+  const doors = key => openings.filter(o=>o[key]).map(o=>({
+    panels:schedulePanels(o),
+    width:o.width, height:o.height, qty:o.qty
+  }));
+  return {
+    windowCount:String(count), totalLF:String(lf),
+    slidingDoors:doors("isSlider"),
+    bifoldDoors:doors("isBifold"),
+    buckList:openings.length ? optimizeCutList(openings) : null
+  };
+}
+
 function applyFullExtraction(text, source) {
   clearAllAiFilled();   // fresh upload → recompute which fields are AI-filled
   const openings = parseOpenings(text);
@@ -39520,14 +39692,9 @@ function applyFullExtraction(text, source) {
     // Sliding glass doors AND bifold doors are their own categories — split them
     // out of the window count + LF so they don't get priced (or counted) as
     // windows. Bifolds also never touch the window LF total.
-    const windows = openings.filter(o => !o.isSlider && !o.isBifold);
-    const sliders = openings.filter(o => o.isSlider);
-    const bifolds = openings.filter(o => o.isBifold);
-
-    if (windows.length) {
-      const count = windows.reduce((s, o) => s + o.qty, 0);
-      const lfInches = windows.reduce((s, o) => s + o.qty * 2 * (o.width + o.height), 0);
-      const lf = Math.round((lfInches / 12) * 10) / 10;
+    const takeoff = scheduleTakeoff(openings);
+    const count = Number(takeoff.windowCount), lf = Number(takeoff.totalLF);
+    if (count) {
       STATE.windowCount = String(count);
       const wc = document.getElementById("windowCountInput"); if (wc) wc.value = STATE.windowCount;
       STATE.totalLF = String(lf);
@@ -39538,13 +39705,8 @@ function applyFullExtraction(text, source) {
 
     // Sliding glass doors → their own bucket (panels + size). Replace any prior
     // list (fresh upload supersedes).
-    const sgdCfg = DATA.config.slidingDoors || {};
-    const fallbackPW = sgdCfg.defaultPanelWidthIn || 36;
-    STATE.slidingDoors = sliders.map(o => ({
-      panels: o.panels || Math.max(2, Math.min(8, Math.round((o.width || 0) / fallbackPW) || 2)),
-      width: o.width, height: o.height, qty: o.qty,
-    }));
-    if (sliders.length) {
+    STATE.slidingDoors = takeoff.slidingDoors;
+    if (STATE.slidingDoors.length) {
       const sgdCount = STATE.slidingDoors.reduce((s, d) => s + d.qty, 0);
       const panelTotal = STATE.slidingDoors.reduce((s, d) => s + d.qty * d.panels, 0);
       if (typeof renderSlidingDoors === "function") renderSlidingDoors();
@@ -39555,13 +39717,8 @@ function applyFullExtraction(text, source) {
     }
 
     // Bifold doors → their own bucket (panels + size), same as sliders.
-    const bfCfg = DATA.config.bifoldDoors || {};
-    const bfFallbackPW = bfCfg.defaultPanelWidthIn || 32;
-    STATE.bifoldDoors = bifolds.map(o => ({
-      panels: o.panels || Math.max(2, Math.min(10, Math.round((o.width || 0) / bfFallbackPW) || 3)),
-      width: o.width, height: o.height, qty: o.qty,
-    }));
-    if (bifolds.length) {
+    STATE.bifoldDoors = takeoff.bifoldDoors;
+    if (STATE.bifoldDoors.length) {
       const bfCount = STATE.bifoldDoors.reduce((s, d) => s + d.qty, 0);
       const bfPanels = STATE.bifoldDoors.reduce((s, d) => s + d.qty * d.panels, 0);
       if (typeof renderBifoldDoors === "function") renderBifoldDoors();
@@ -39573,7 +39730,7 @@ function applyFullExtraction(text, source) {
 
     // Buck cut list is built from ALL openings (windows + sliders + bifolds) so
     // bucking covers every frame.
-    STATE.buckList = optimizeCutList(openings);
+    STATE.buckList = takeoff.buckList;
     if (STATE.buckList && STATE.buckList.totalBoards) applied.push(`cut list (${STATE.buckList.totalBoards} boards)`);
   }
   if (matchedMfg != null) {
@@ -40085,8 +40242,10 @@ function optimizeCutList(openings) {
   //    Sliding glass doors AND bifold doors get NO sill — head + 2 jambs only.
   let pieces = [];
   openings.forEach((op, idx) => {
+    // Retain framed openings for trim footage and the door coverage check.
+    if (op.noBuck) return;
     const opId = "Op" + String(idx + 1).padStart(2, "0");
-    const hasSill = !op.isSlider && !op.isBifold;        // doors get head + 2 jambs, no sill
+    const hasSill = !op.isSlider && !op.isBifold && !op.isSwing;        // doors get head + 2 jambs, no sill
     // Jambs tuck UNDER the head (and sit on the sill) — the head sits on top of
     // them to be screwed off — so each jamb is cut shorter than the R.O. height
     // by the thickness of every horizontal member it meets: head + sill on a
@@ -40299,6 +40458,7 @@ function renderBuckOpeningsEditor() {
     .map(t => `<option value="${t}"${t === sel ? " selected" : ""}>${BUCK_DIM_LABELS[t]}</option>`).join("");
   const rows = ops.map((oRaw, i) => {
     const o = ensureRawDims(oRaw);
+    if (o.noBuck) return "";
     const mw = masonryFromRaw(o.rawWidth, o.dimType);
     const mh = masonryFromRaw(o.rawHeight, o.dimType);
     return `<div class="flex items-center gap-2 text-[12px]">
@@ -40329,7 +40489,7 @@ function setBuckOpeningDim(idx, val) {
   if (!bl || !Array.isArray(bl.openings)) return;
   const ops = bl.openings.map((o, i) => {
     const o2 = ensureRawDims(o);
-    if (i !== idx) return o2;
+    if (i !== idx || o2.noBuck) return o2;
     return { ...o2, dimType: val,
              width: masonryFromRaw(o2.rawWidth, val), height: masonryFromRaw(o2.rawHeight, val) };
   });
@@ -40351,7 +40511,7 @@ function setBuckDimDefault(val) {
   if (bl && Array.isArray(bl.openings) && val !== prev) {
     const ops = bl.openings.map(o => {
       const o2 = ensureRawDims(o);
-      if (o2.dimType !== prev) return o2;
+      if (o2.noBuck || o2.dimType !== prev) return o2;
       return { ...o2, dimType: val,
                width: masonryFromRaw(o2.rawWidth, val), height: masonryFromRaw(o2.rawHeight, val) };
     });
