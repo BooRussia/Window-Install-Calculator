@@ -28086,13 +28086,19 @@ function verifyQuoteBridge(jobId, userId) {
         if (![result.totalCost,result.profit,result.sellingPrice].every(Number.isFinite))
           throw new Error("Check the account rates before quoting this job.");
         return {
-          result, state:STATE, stock, lumber:buckLumberName(), yard:buckYardOrderString(stock), floors:floorMult(),
+          result, state:STATE, stock, byOpening:stock ? buckByOpening(stock) : null,
+          lumber:buckLumberName(), yard:buckYardOrderString(stock), floors:floorMult(),
           procurement:materialsNeededTotal(items), materials:items.map(e=>({
             label:e.trimPart?.label || e.row.name, cost:materialsEntryCost(e),
             qty:e.buckList ? buckYardOrderString(e.buckList) : e.proc ? e.proc.packs+" "+e.proc.packLabel : ""
           }))
         };
       });
+    },
+    // Same printable cut list as Anchor's Job Files, for the Workshop's own takeoff.
+    cutListPdf(stock, info, mode) {
+      check();
+      exportCutListPDF(mode || "view", { buckList: stock, jobName: info && info.name, address: info && info.address });
     },
     open(state) {
       check();
@@ -40229,6 +40235,31 @@ function formatInches(n) {
   return `${w} ${num}/${den}"`;
 }
 
+// A plan mark at the start of a schedule room ("W1 · Garage", "D5a - Lanai",
+// "W-12 Bedroom") → { mark: "W1", rest: "Garage" }. Null when there is none.
+function buckMarkOf(room) {
+  const m = String(room || "").match(/^\s*([A-Z]{1,3}-?\d{1,3}[A-Za-z]?)(?=$|[\s·:,\-–—])[\s·:,\-–—]*(.*)$/);
+  return m ? { mark: m[1].replace("-", ""), rest: m[2].trim() } : null;
+}
+// Pieces grouped per opening for the "by opening" view:
+// [{ id, room, parts:[{ type, length, count, splice }] }], openings in mark order,
+// Jamb L/R merged into one "Jamb" line. Spliced parts stay separate (part 1, 2…).
+function buckByOpening(bl) {
+  const ops = new Map(), order = { Head: 0, Sill: 1, Jamb: 2 };
+  (bl && bl.boards || []).forEach(b => b.cuts.forEach(c => {
+    if (!ops.has(c.opId)) ops.set(c.opId, { id: c.opId, room: c.room || "", parts: new Map() });
+    const type = c.type.startsWith("Jamb") ? "Jamb" : c.type;
+    const key = type + "|" + c.length + "|" + (c.splice || "");
+    const p = ops.get(c.opId).parts;
+    if (!p.has(key)) p.set(key, { type, length: c.length, count: 0, splice: c.splice || 0 });
+    p.get(key).count++;
+  }));
+  const num = id => { const m = String(id).match(/^([A-Za-z]+)-?(\d+)(.*)$/); return m ? [m[1], +m[2], m[3]] : [String(id), 0, ""]; };
+  return [...ops.values()].map(o => ({ id: o.id, room: o.room, parts: [...o.parts.values()]
+      .sort((a, b) => order[a.type] - order[b.type] || a.splice - b.splice || b.length - a.length) }))
+    .sort((a, b) => { const x = num(a.id), y = num(b.id); return x[0].localeCompare(y[0]) || x[1] - y[1] || x[2].localeCompare(y[2]); });
+}
+
 // Deterministic cut-list optimizer — Best Fit Decreasing bin packing.
 // Packs all buck pieces onto stock boards minimizing total lumber bought,
 // then downsizes each board to the smallest stock length that still fits.
@@ -40244,7 +40275,11 @@ function optimizeCutList(openings) {
   openings.forEach((op, idx) => {
     // Retain framed openings for trim footage and the door coverage check.
     if (op.noBuck) return;
-    const opId = "Op" + String(idx + 1).padStart(2, "0");
+    // Plan mark (W1, D5a…) when the opening has one, so the crew reads the
+    // same id as the plans; otherwise a running Op01, Op02…
+    const lead = op.mark ? null : buckMarkOf(op.room);
+    const opId = op.mark || (lead && lead.mark) || "Op" + String(idx + 1).padStart(2, "0");
+    const room = op.mark ? (op.place != null ? op.place : op.room) : lead ? lead.rest : op.room;
     const hasSill = !op.isSlider && !op.isBifold && !op.isSwing;        // doors get head + 2 jambs, no sill
     // Jambs tuck UNDER the head (and sit on the sill) — the head sits on top of
     // them to be screwed off — so each jamb is cut shorter than the R.O. height
@@ -40252,10 +40287,10 @@ function optimizeCutList(openings) {
     // window (−3"), head only on a door (−1.5").
     const jambLen = Math.max(1, op.height - lumberThk * (hasSill ? 2 : 1));
     for (let q = 0; q < op.qty; q++) {
-      pieces.push({ opId, room: op.room, type: "Head",  length: op.width });
-      if (hasSill) pieces.push({ opId, room: op.room, type: "Sill", length: op.width });
-      pieces.push({ opId, room: op.room, type: "Jamb L", length: jambLen });
-      pieces.push({ opId, room: op.room, type: "Jamb R", length: jambLen });
+      pieces.push({ opId, room, type: "Head",  length: op.width });
+      if (hasSill) pieces.push({ opId, room, type: "Sill", length: op.width });
+      pieces.push({ opId, room, type: "Jamb L", length: jambLen });
+      pieces.push({ opId, room, type: "Jamb R", length: jambLen });
     }
   });
 
@@ -40598,11 +40633,19 @@ function updateJobFilesUI() {
 }
 
 /* ---------- Printable PDF ---------- */
-function exportCutListPDF(mode) {
-  if (!jsPdfReady()) { loadJsPdf().then(() => exportCutListPDF(mode)).catch(() => toast("Couldn't load the PDF engine — check your connection")); return; }
-  const bl = STATE.buckList;
+// jsPDF's built-in fonts only cover Latin-1: spell out arrows and ligatures that
+// plan readers put in room names ("Family Room → Lanai", "Oﬃce").
+const buckPdfText = t => String(t == null ? "" : t).replace(/\s*\u2192\s*/g, " to ")
+  .replace(/\uFB00/g, "ff").replace(/\uFB01/g, "fi").replace(/\uFB02/g, "fl").replace(/\uFB03/g, "ffi").replace(/\uFB04/g, "ffl")
+  .replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/[^\x20-\x7E\xA0-\xFF]/g, "").replace(/\s+/g, " ").trim();
+// opts (3D Workshop): { buckList, jobName, address } prints a cut list that isn't
+// the calculator's STATE, without the saved-job gate (nothing is issued to a customer).
+function exportCutListPDF(mode, opts) {
+  opts = opts || {};
+  if (!jsPdfReady()) { loadJsPdf().then(() => exportCutListPDF(mode, opts)).catch(() => toast("Couldn't load the PDF engine — check your connection")); return; }
+  const bl = opts.buckList || STATE.buckList;
   if (!bl || !bl.boards || !bl.boards.length) { toast("Generate a cut list first"); return; }
-  if (!requireSavedJobForExport(() => exportCutListPDF(mode))) return;
+  if (!opts.buckList && !requireSavedJobForExport(() => exportCutListPDF(mode))) return;
   window.track("buck_pdf_downloaded");
   const { jsPDF } = window.jspdf;
   const doc = new jsPDF({ unit: "pt", format: "letter" });
@@ -40629,10 +40672,12 @@ function exportCutListPDF(mode) {
   y += 16;
 
   // Job info
-  if (STATE.customerName || STATE.customerAddress) {
+  const jobName = opts.buckList ? opts.jobName : STATE.customerName;
+  const jobAddr = opts.buckList ? opts.address : STATE.customerAddress;
+  if (jobName || jobAddr) {
     doc.setFontSize(9); doc.setTextColor(60, 60, 60);
-    if (STATE.customerName) { doc.text(STATE.customerName, M, y); y += 12; }
-    if (STATE.customerAddress) { doc.text(STATE.customerAddress, M, y); y += 12; }
+    if (jobName) { doc.text(buckPdfText(jobName), M, y); y += 12; }
+    if (jobAddr) { doc.text(buckPdfText(jobAddr), M, y); y += 12; }
     y += 6;
   }
 
@@ -40689,9 +40734,11 @@ function exportCutListPDF(mode) {
       // cut length
       doc.setFont("helvetica", "bold"); doc.setFontSize(11); doc.setTextColor(20, 20, 20);
       doc.text(formatInches(cut.length), M + 32, y);
-      // opening + room
-      doc.setFont("helvetica", "normal"); doc.setFontSize(9); doc.setTextColor(80, 80, 80);
-      doc.text(`${cut.opId}  ${cut.room}`, M + 116, y);
+      // opening mark (bold) + room
+      doc.setFont("helvetica", "bold"); doc.setFontSize(10); doc.setTextColor(20, 20, 20);
+      doc.text(buckPdfText(cut.opId), M + 116, y);
+      doc.setFont("helvetica", "normal"); doc.setFontSize(9); doc.setTextColor(90, 90, 90);
+      doc.text(doc.splitTextToSize(buckPdfText(cut.room), pageW - M - 120 - (M + 166))[0] || "", M + 166, y);
       // piece type, color-coded with a dot
       const c = colorFor(cut.type);
       doc.setFillColor(c[0], c[1], c[2]);
@@ -40706,6 +40753,36 @@ function exportCutListPDF(mode) {
     doc.line(M, y - 2, pageW - M, y - 2);
     y += 12;
   });
+
+  // ---- Pieces by opening: which cuts go where ----
+  const byOp = buckByOpening(bl);
+  if (byOp.length) {
+    if (y + 60 > pageH - 44) { doc.addPage(); y = M + 14; }
+    doc.setFont("helvetica", "bold"); doc.setFontSize(8); doc.setTextColor(PDF_LABEL[0], PDF_LABEL[1], PDF_LABEL[2]);
+    doc.text("PIECES BY OPENING", M, y);
+    y += 16;
+    const colX = [M + 8, M + 150, M + 270, M + 390];
+    byOp.forEach((op, i) => {
+      const rows = Math.max(1, Math.ceil(op.parts.length / 3));
+      const h = 15 + rows * 13;
+      if (y + h > pageH - 44) { doc.addPage(); y = M + 14; }
+      if (i % 2 === 0) { doc.setFillColor(247, 247, 247); doc.rect(M, y - 11, pageW - 2 * M, h - 2, "F"); }
+      doc.setFont("helvetica", "bold"); doc.setFontSize(11); doc.setTextColor(20, 20, 20);
+      doc.text(buckPdfText(op.id), colX[0], y);
+      doc.setFont("helvetica", "normal"); doc.setFontSize(8); doc.setTextColor(110, 110, 110);
+      doc.text(doc.splitTextToSize(buckPdfText(op.room), 130)[0] || "", colX[0], y + 11);
+      op.parts.forEach((p, k) => {
+        const px = colX[1 + (k % 3)], py = y + Math.floor(k / 3) * 13;
+        const c = colorFor(p.type);
+        doc.setFont("helvetica", "bold"); doc.setFontSize(9); doc.setTextColor(c[0], c[1], c[2]);
+        const label = p.type + (p.splice ? ` pt ${p.splice}` : "");
+        doc.text(label, px, py);
+        doc.setTextColor(20, 20, 20);
+        doc.text(`${p.count > 1 ? p.count + " x " : ""}${formatInches(p.length)}`, px + doc.getTextWidth(label) + 5, py);
+      });
+      y += h;
+    });
+  }
 
   // ---- Page footers ----
   const pages = doc.internal.getNumberOfPages();
