@@ -402,7 +402,7 @@ export async function mountVerify(root, opts = {}) {
         <button data-vf-tab="order" role="tab" aria-selected="false">${job.job.planOnly ? "Schedule" : "Orders"}<span class="vf-badge" data-orders hidden></span></button>
       </div>
       ${opts.workshop ? `<button class="vf-btn vf-work-btn" data-vf="workshop" title="Open private quote" aria-label="Open Workshop">${icon("M4 4h16v16H4zM8 8h8M8 12h1m3 0h1m3 0h1M8 16h1m3 0h1m3 0h1")}<span>Workshop</span></button>` : ""}
-      ${opts.library ? '<button class="vf-btn vf-save-job" data-vf="save-job" title="Save on this device">Save job</button>' : ""}
+      ${opts.library ? '<button class="vf-btn vf-save-job" data-vf="save-job" title="Save job and Workshop draft">Save job</button>' : ""}
       <div class="vf-sp"></div>
       <span class="vf-sync" data-vf-sync role="status" hidden></span>
       <button class="vf-homebtn" data-vf="gohome" aria-label="Back to overview" title="Back to overview"><svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 10 3.5l7 6"/><path d="M5 8.5V16.5h10V8.5"/></svg><span>Overview</span></button>
@@ -412,7 +412,7 @@ export async function mountVerify(root, opts = {}) {
         <button class="vf-btn" data-vf="list">${icon("M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5")} Openings</button>
         <button class="vf-btn vf-morebtn" data-vf="more" aria-haspopup="true" aria-expanded="false">More <i>▾</i></button>
         <div class="vf-sec" role="menu">
-          <div class="vf-msec"><small>View</small><div>${[["home","House"],["unbox","Unboxed"],["top","Top"]].map(([k,t]) => `<button data-vf="${k}" data-view class="${k === "home" ? "on" : ""}">${t}</button>`).join("")}</div></div>
+          <div class="vf-msec"><small>View</small><div>${[["home","House"],["unbox","Unboxed"],["top","Top"],...(M.interior?.doors?.length?[["inside","Inside"]]:[])].map(([k,t]) => `<button data-vf="${k}" data-view class="${k === "home" ? "on" : ""}">${t}</button>`).join("")}</div></div>
           <div class="vf-msec"><small>Sizes shown</small><div><button data-l="mo" class="mo"><i></i>Masonry</button><button data-l="ro" class="ro"><i></i>Rough</button><button data-l="unit" class="unit"><i></i>Unit</button></div></div>
           <button class="vf-btn vf-mitem" data-vf="key">Color key</button>
           ${opts.library ? '<button class="vf-btn vf-mitem" data-vf="save-job">Save job</button>' : ""}
@@ -432,7 +432,9 @@ export async function mountVerify(root, opts = {}) {
         <button data-vf="home" class="on">${icon("M3 10l9-7 9 7v11H3zM9 21v-8h6v8")}House</button>
         <button data-vf="unbox">${icon("M2 5h20v14H2zM8 5v14M16 5v14")}Unboxed</button>
         <button data-vf="top">${icon("M3 3h18v18H3zM3 12h9v9M12 3v5h9")}Top</button>
+        ${M.interior?.doors?.length?'<button data-vf="inside">Inside</button>':""}
       </div>
+      <div class="vf-inside" hidden></div>
       <div class="vf-progress"></div>
       <nav class="vf-jump" aria-label="Openings on this wall" hidden></nav>
       <aside class="vf-list"></aside>
@@ -973,6 +975,48 @@ export async function mountVerify(root, opts = {}) {
     renderer.dispose();renderer.forceContextLoss();root.replaceChildren();
     return preview;
   }
+  const interior=M.interior?.doors?.length ? (await import("./interior.js")).drawInterior(THREE,M.interior,W) : null;
+  if(interior){interior.group.visible=false;scene.add(interior.group);}
+  let inside=false;
+  const insideEl=$(".vf-inside");
+  function leaveInside(){
+    if(!inside)return;
+    inside=false;
+    $(".vf").classList.remove("inside");
+    insideEl.hidden=true;
+    interior.highlight(null);
+    ghostables.forEach(m=>m.visible=true);
+    viewButtons();invalidate();
+  }
+  function showInside(id){
+    if(!interior)return;
+    if(!inside){
+      if(unboxed||tweens.has("fold"))setUnboxed(false,true);
+      overview();list.classList.remove("show");list.classList.add("hide");
+      topView=false;inside=true;
+      $(".vf").classList.add("inside");
+      roofGroup.visible=false; $('[data-vf="roof"]').classList.remove("on");
+      ghostables.forEach(m=>m.visible=false);
+      viewButtons();invalidate();
+    }
+    const d=interior.doors.get(id);
+    const keys=[...interior.doors.keys()];
+    const i=keys.indexOf(id);
+    insideEl.hidden=false;
+    insideEl.innerHTML=`<div><b>${keys.length} interior doors</b><span>Supply only · Installed by others</span></div>
+      <div><button data-door-step="-1" aria-label="Previous door">‹</button>
+      <select aria-label="Find interior door"><option value="">All rooms</option>${[...interior.doors.values()].map(o=>`<option value="${o.id}" ${o===d?"selected":""}>${o.id} · ${esc(o.room)}</option>`).join("")}</select>
+      <button data-door-step="1" aria-label="Next door">›</button></div>
+      <small>${d ? esc(d.type)+" · "+(d.width&&d.height?d.width+'″ × '+d.height+'″ nominal':"Verify size on plan"):"Select a door to inspect · "+esc(M.interior.sheet)}</small>`;
+    insideEl.querySelector("select").onchange=e=>showInside(e.target.value);
+    insideEl.querySelectorAll("button").forEach(b=>b.onclick=()=>showInside(keys[((i<0 && b.dataset.doorStep==="-1"?0:i)+Number(b.dataset.doorStep)+keys.length)%keys.length]));
+    interior.highlight(id);
+    const target=d?W(...d.at,4):W(CX,CY,3);
+    const dir=new THREE.Vector3(-.16,1,.035).normalize();
+    const pos=d ? target.clone().addScaledVector(dir,size().w<650?30:24) : fitPos(target,dir,HOME_PTS,65);
+    if(!d)pos.sub(target).multiplyScalar(size().w<650?1.2:1.1).add(target);
+    updateView();flyTo(pos,target,550);
+  }
   const WKEY = "anchor_verify_walk_" + job.job.slug;
   let walkState = (() => { try { const v = JSON.parse(localStorage.getItem(WKEY)) || {}; return { mode: v.mode || "mo", i: v.i || 0 }; } catch (_) { return { mode: "mo", i: 0 }; } })();
   walkState.results = store.results || {};
@@ -1095,6 +1139,7 @@ export async function mountVerify(root, opts = {}) {
 
   function select(o) {
     if (!o || !o.g) return;
+    leaveInside();
     jump.hidden = true;
     if (walking) { const j = walkOrder.indexOf(o); if (j >= 0) walkGo(j); return; }
     if (tab !== "3d") setTab("3d");
@@ -1218,7 +1263,7 @@ export async function mountVerify(root, opts = {}) {
     return { pos: target.clone().addScaledVector(flatDir, Math.max(12,dist * 1.02)), target };
   }
   function viewButtons() {
-    const active = unboxed ? "unbox" : topView ? "top" : "home";
+    const active = inside ? "inside" : unboxed ? "unbox" : topView ? "top" : "home";
     $$(".vf-views button, .vf-msec [data-view]").forEach(b => { b.classList.toggle("on",b.dataset.vf === active); b.setAttribute("aria-pressed",String(b.dataset.vf === active)); });
   }
   function setUnboxed(v, instant = false) {
@@ -1466,7 +1511,8 @@ export async function mountVerify(root, opts = {}) {
     const btn=$(".vf-save-job");
     try {
       btn.textContent="Saving…";
-      await opts.library.save(workshop?.snapshot() ?? opts.library.draft);
+      if (workshop || !opts.library.cloud || opts.library.localOnly) await opts.library.save(workshop?.snapshot() ?? opts.library.draft);
+      if (workEl?.querySelector("[data-draft-status]")) workEl.querySelector("[data-draft-status]").textContent=opts.library.cloud?"Saved to account":"Saved on device";
       if (back) return opts.library.back();
       btn.textContent="Saved ✓";
       setTimeout(()=>{ if(!disposed && !saving) btn.textContent="Save job"; },1800);
@@ -1482,6 +1528,7 @@ export async function mountVerify(root, opts = {}) {
     try {
       const { createWorkshop } = await import("./workshop.js");
       if (disposed || request !== workRequest || document.hidden) return;
+      if (opts.library?.offline) throw new Error("Reconnect and reopen this job to load your account draft. The model and site walk are still available.");
       if (!workshop) workshop = createWorkshop(workEl,job,opts.workshop,()=>setTab(returnTab),opts.library);
       workshop.show();
       tab = "workshop";
@@ -1522,6 +1569,8 @@ export async function mountVerify(root, opts = {}) {
     // any other tap closes the menu, except the Sizes chips, which toggle in place
     if (toolsEl.classList.contains("more-open") && (!b || b.dataset.vf !== "more") && !e.target.closest(".vf-msec [data-l]")) setMore(false);
     if (!b) return; const a = b.dataset.vf;
+    if(a==="inside"){showInside();return;}
+    if(inside && ["home","top","unbox","roof","list","walk","supplier","gohome"].includes(a))leaveInside();
     if (a === "more") { setMore(!toolsEl.classList.contains("more-open")); return; }
     if (a === "jobs") saveJob(true);
     else if (a === "save-job") saveJob();
@@ -1893,13 +1942,19 @@ export async function mountVerify(root, opts = {}) {
   on(renderer.domElement, "pointerup", e => {
     if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6) return;
     toPtr(e); ray.setFromCamera(ptr, camera);
+    if(inside){
+      const door=ray.intersectObjects(interior.hits,false)[0]?.object.userData.door;
+      if(door)showInside(door);
+      return;
+    }
     const hit = ray.intersectObjects(roofGroup.visible ? [...hitboxes, wallGroup, roofGroup] : [...hitboxes, wallGroup], true)[0];
     if (hit && hit.object.userData.o) select(hit.object.userData.o);
   });
-  on(renderer.domElement, "pointermove", e => { toPtr(e); ray.setFromCamera(ptr, camera); renderer.domElement.style.cursor = ray.intersectObjects(hitboxes, false)[0] ? "pointer" : ""; });
+  on(renderer.domElement, "pointermove", e => { toPtr(e); ray.setFromCamera(ptr, camera); renderer.domElement.style.cursor = ray.intersectObjects(inside?interior.hits:hitboxes, false)[0] ? "pointer" : ""; });
   on(window, "keydown", e => {
     if (e.key !== "Escape") return;
     if (tab === "workshop") { setTab(returnTab); return; }
+    if (inside) {leaveInside();goHome();return;}
     if (toolsEl.classList.contains("more-open")) { setMore(false); return; }
     if (!$(".vf-modal").hidden) { $(".vf-modal").hidden = true; return; }
     if (list.classList.contains("show")) { list.classList.remove("show"); return; }
@@ -1955,12 +2010,13 @@ export async function mountVerify(root, opts = {}) {
     dirty = tweens.size > 0;
     const near = Math.min(2, Math.max(.1, camera.position.distanceTo(controls.target) * .015));
     if (Math.abs(near - camera.near) > .02) { camera.near = near; camera.updateProjectionMatrix(); }
-    elevLabels.forEach(l => l.visible = !selected && !unboxed && !foldK);
+    if(interior)interior.group.visible=!roofGroup.visible && !unboxed && !foldK && !walking;
+    elevLabels.forEach(l => l.visible = !inside && !selected && !unboxed && !foldK);
     flatLabels.forEach(l => l.visible = unboxed && foldK === 1 && !selected);
     renderer.render(scene, camera);
     // Use the same world transforms as the rendered walls, even just after refolding.
     camera.getWorldDirection(viewDir);
-    for (const o of tagPriority) o.tagObj.visible = headVisible(o);
+    for (const o of tagPriority) o.tagObj.visible = !inside && headVisible(o);
     labelR.render(scene, camera);
     // Reserve label space for flagged openings first when zoomed out.
     const used = unboxed ? flatLabels.filter(l => l.visible).map(l => l.element.getBoundingClientRect()) : [];
