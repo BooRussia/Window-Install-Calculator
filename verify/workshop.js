@@ -7,6 +7,30 @@ const options = (items,value) => items.map(([key,text])=>`<option value="${escap
 const kinds = [["window","Window"],["swing","Single swing"],["double","Double swing"],["slider","Sliding"],["bifold","Bifold"]];
 const dims = [["mo","Masonry"],["ro","Rough"],["nominal","Unit"]];
 const kindOf = o => o.isBifold ? "bifold" : o.isSlider ? "slider" : o.isSwing ? (o.panels===2 ? "double" : "swing") : "window";
+// 75.5 → 75½″ (nearest ⅛″, the way it reads on a tape)
+const inch = n => {
+  if (!Number.isFinite(n)) return "—";
+  let w = Math.floor(n), e = Math.round((n - w) * 8);
+  if (e === 8) { w++; e = 0; }
+  return w + (["","⅛","¼","⅜","½","⅝","¾","⅞"][e]) + "″";
+};
+const MARK = /^\s*([A-Z]{1,3}-?\d{1,3}[A-Za-z]?)(?=$|[\s·:,\-–—])[\s·:,\-–—]*(.*)$/;
+// Every row gets a plan mark for the cut list: its own, one read off the front of
+// the room ("W1 · Garage"), or the next free W#/D# for that kind.
+export function markRows(rows) {
+  if (!rows) return rows;
+  const used = new Set(), next = { W:0, D:0 };
+  const read = o => o.mark ? { mark:o.mark, place:o.place ?? o.room } : (m => m && { mark:m[1].replace("-",""), place:m[2].trim() })(String(o.room||"").match(MARK));
+  const found = rows.map(read);
+  found.forEach(f => f && used.add(f.mark));
+  return rows.map((o,i) => {
+    if (found[i]) return { ...o, ...found[i] };
+    const k = o.isSwing||o.isSlider||o.isBifold ? "D" : "W";
+    let id; do id = k + (++next[k]); while (used.has(id));
+    used.add(id);
+    return { ...o, mark:id, place:o.room };
+  });
+}
 
 export function modelTakeoff(job) {
   return job.openings.filter(o=>!o.byOthers).map(o=>{
@@ -17,7 +41,7 @@ export function modelTakeoff(job) {
     const isBifold = /bifold/i.test(type);
     const isSwing = o.kind==="door" && !isSlider && !isBifold;
     const panels = Number(o.order?.panels || o.plan?.panels || ((isBifold || isSlider) && o.style?.n)) || (isSwing ? (type==="FRENCH" ? 2 : 1) : null);
-    return { room:[o.id,o.room].filter(Boolean).join(" · "), qty:1, panels, isSlider,isBifold,isSwing,
+    return { room:[o.id,o.room].filter(Boolean).join(" · "), mark:o.id, place:o.room||"", qty:1, panels, isSlider,isBifold,isSwing,
       noBuck:o.struct==="frame", dimType:"mo", rawWidth:size?.[0], rawHeight:size?.[1] };
   });
 }
@@ -38,7 +62,7 @@ export function createWorkshop(root,job,bridge,hide,library) {
     houseType:model.some(r=>!r.noBuck) ? "Block Framed" : "Stick Framed"} } };
   if (saved) sources.saved = {name:"Linked quote",rows:null,settings:saved};
   const orders = job.orders || [], vendor = orderSummary(orders);
-  let cost = vendor.total, active = saved ? "saved" : "model", visible=false, busy=false, message="", error="";
+  let cost = vendor.total, active = saved ? "saved" : "model", visible=false, busy=false, message="", error="", cutView="opening";
   const draft=library?.draft;
   if (draft) {
     if (draft.model) sources.model=draft.model;
@@ -52,6 +76,17 @@ export function createWorkshop(root,job,bridge,hide,library) {
   const data = ()=>sources[active];
   const field = (key,title) => `<label>${title}<select data-setting="${key}">${options(choices[key].map(k=>[k,k]),data().settings[key])}</select></label>`;
   const toggle = (key,title) => `<label class="qw-check"><input type="checkbox" data-setting="${key}" ${data().settings[key]?"checked":""}>${title}</label>`;
+  const PART = { Head:"head", Sill:"sill", Jamb:"jamb" };
+  const cutsHTML = (stock,byOpening,yard,lumber,floors) => `
+    <div class="qw-cutbar"><p>${escape(yard)} · ${escape(lumber)}${floors>1?" · repeat × "+floors:""}</p>
+      <button class="qw-primary qw-pdf" data-cut-pdf>${'<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M7 11l5 5 5-5M5 21h14"/></svg>'}Cut list PDF</button></div>
+    <div class="qw-seg" role="tablist"><button role="tab" data-cut-view="opening" aria-selected="${cutView==="opening"}">By opening</button><button role="tab" data-cut-view="board" aria-selected="${cutView==="board"}">By board</button></div>
+    <div class="qw-byop" data-cut-pane="opening" ${cutView==="opening"?"":"hidden"}>${(byOpening||[]).map(op=>`<div class="qw-op">
+      <b class="qw-mark">${escape(op.id)}</b><small>${escape(op.room)}</small>
+      <div>${op.parts.map(p=>`<span class="qw-part ${PART[p.type]||""}"><i>${escape(p.type)}${p.splice?" pt "+p.splice:""}</i>${p.count>1?p.count+" × ":""}${inch(p.length)}</span>`).join("")}</div></div>`).join("")}</div>
+    <div class="qw-boards" data-cut-pane="board" ${cutView==="board"?"":"hidden"}>${(stock.boards||[]).map(b=>`<div class="qw-board">
+      <div class="qw-bhead"><b>Board ${b.n}</b><span>${b.stock/12} ft${b.drop>0?" · drop "+inch(b.drop):""}</span></div>
+      ${b.cuts.map(c=>{const t=c.type.startsWith("Jamb")?"Jamb":c.type;return `<div class="qw-cut"><b class="qw-mark">${escape(c.opId)}</b><span class="qw-part ${PART[t]||""}"><i>${escape(c.type)}${c.splice?" pt "+c.splice:""}</i></span><strong>${inch(c.length)}</strong></div>`;}).join("")}</div>`).join("")}</div>`;
   const line = (k,v,sub="")=>`<div class="qw-line"><span>${escape(k)}${sub?`<small>${escape(sub)}</small>`:""}</span><b>${escape(v)}</b></div>`;
   const rowHTML = (o,i) => {
     const input = (key,label,value,min,step) => `<label>${label}<input type="number" inputmode="${step===1?"numeric":"decimal"}" data-row="${key}" min="${min}" step="${step}" value="${escape(value)}" required></label>`;
@@ -125,8 +160,8 @@ export function createWorkshop(root,job,bridge,hide,library) {
     try {
       if (root.querySelector("input:invalid:not([data-cost])")) throw new Error("Check the highlighted fields before quoting.");
       const {rows,settings} = data();
-      priced=bridge.price(settings,rows);
-      const {result:r,materials,procurement,stock,yard,lumber,floors}=priced;
+      priced=bridge.price(settings,markRows(rows));
+      const {result:r,materials,procurement,stock,byOpening,yard,lumber,floors}=priced;
       const doorCount=group=>group.items.reduce((sum,d)=>sum+d.qty,0);
       const sliding=doorCount(r.slidingDoors), folding=doorCount(r.bifoldDoors);
       const doors=r.swingDoors.total+sliding+folding;
@@ -147,9 +182,8 @@ export function createWorkshop(root,job,bridge,hide,library) {
         <details><summary>Materials to buy <b>${money(procurement)}</b></summary>
         <p>Full packs at purchase prices. These are already accounted for in the estimate at usage rates.</p>
         ${materials.map(x=>line(x.label,money(x.cost),x.qty)).join("")}</details>
-        <details><summary>Bucking <b>${stock?stock.totalBoards+" boards"+(floors>1?" per floor":""):r.rows.some(x=>x.id==="wood_bucking")?"Estimated":"Off"}</b></summary>
-        ${stock?`<p>${escape(lumber)} · ${escape(yard)} · ${stock.wastePercent}% waste${floors>1?" · repeat × "+floors:""}</p>
-          ${(stock.boards||[]).map((b,i)=>line("Board "+(i+1),b.stock/12+" ft",b.cuts.map(c=>[c.room,c.type,c.length+'"'].join(" ")).join(" · "))).join("")}`:
+        <details class="qw-cuts"><summary>Buck cut list <b>${stock?stock.totalBoards+" boards"+(floors>1?" per floor":""):r.rows.some(x=>x.id==="wood_bucking")?"Estimated":"Off"}</b></summary>
+        ${stock?cutsHTML(stock,byOpening,yard,lumber,floors):
           '<p>No cut list priced. Check the wall type, bucking setting and schedule.</p>'}</details>
       </section>`;
     } catch(e) {
@@ -214,6 +248,14 @@ export function createWorkshop(root,job,bridge,hide,library) {
     if (b.hasAttribute("data-show")) hide();
     else if (b.hasAttribute("data-browse")) $("[data-file]").click();
     else if (b.hasAttribute("data-continue") && priced) bridge.open(priced.state);
+    else if (b.hasAttribute("data-cut-pdf") && priced?.stock) {
+      try { bridge.cutListPdf(priced.stock,{name:job.job?.name,address:job.job?.address}); }
+      catch(e) { alert(e.message); }
+    } else if (b.dataset.cutView) {
+      cutView=b.dataset.cutView;
+      root.querySelectorAll("[data-cut-view]").forEach(x=>x.setAttribute("aria-selected",String(x.dataset.cutView===cutView)));
+      root.querySelectorAll("[data-cut-pane]").forEach(x=>x.hidden=x.dataset.cutPane!==cutView);
+    }
     else if (b.hasAttribute("data-add")) {
       data().rows.push({room:"New opening",qty:1,dimType:"nominal",rawWidth:"",rawHeight:""});
       render(true); $(".qw-row:last-child [data-row=rawWidth]").focus();

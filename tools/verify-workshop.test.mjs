@@ -15,7 +15,7 @@ const engine = [
   html.match(/function cleanLF[^\n]*/)[0],
   ...["normalizeCustomerTag","resolveMarginForJob","resolveCrewCostForJob","applyJobToState","clampMarginPct",
     "verifyQuoteBridge","schedulePanels","scheduleTakeoff","matchManufacturer","parseGrokResponse","parseOpenings","parsePlanApprovals",
-    "normalizeBuckDimToken","masonryFromRaw","optimizeCutList","buckYardOrderString"].map(fn),
+    "normalizeBuckDimToken","masonryFromRaw","buckMarkOf","buckByOpening","optimizeCutList","buckYardOrderString"].map(fn),
   html.slice(html.indexOf("const BUCK_RULES ="),html.indexOf("const BUCK_DIM_TYPES"))
 ].join("\n");
 const shim = `
@@ -53,7 +53,7 @@ for(const houseType of ["Block Framed","Stick Framed"]) for(const markup of [nul
 assert.throws(()=>api.price(defaults,[{...rows[0],qty:-1}]));
 assert.equal(now(),original);
 const ui=readFileSync(new URL("../verify/workshop.js",import.meta.url),"utf8");
-const {modelTakeoff,orderSummary}=await import("data:text/javascript;base64,"+Buffer.from(ui).toString("base64"));
+const {modelTakeoff,orderSummary,markRows}=await import("data:text/javascript;base64,"+Buffer.from(ui).toString("base64"));
 assert.equal(orderSummary([{total:10},{total:null}]).total,null);
 assert.equal(orderSummary([{total:10},{total:0}]).total,10);
 assert.equal(orderSummary([]).total,null);
@@ -67,7 +67,14 @@ const mixed=api.price(block,openings);
 assert.equal(mixed.result.wc,1);
 assert.equal(mixed.result.swingDoors.double,1);
 assert.equal(mixed.stock.pieces,3);
-assert.ok(mixed.stock.boards.flatMap(b=>b.cuts).every(c=>c.room==="B" && c.type!=="Sill"));
+assert.ok(mixed.stock.boards.flatMap(b=>b.cuts).every(c=>c.opId==="B" && c.type!=="Sill"));
+// Cut list uses plan marks: W1 head/sill/jambs, grouped per opening
+const marked=api.price(block,markRows([{room:"W1 · Garage",qty:1,dimType:"mo",rawWidth:40,rawHeight:50},
+  {room:"Office",qty:1,dimType:"mo",rawWidth:30,rawHeight:40},{room:"Den",qty:2,dimType:"mo",rawWidth:24,rawHeight:36,mark:"W7",place:"Den"}]));
+assert.deepEqual(JSON.parse(JSON.stringify(marked.byOpening.map(o=>[o.id,o.room]))),[["W1","Garage"],["W2","Office"],["W7","Den"]]);
+assert.deepEqual(JSON.parse(JSON.stringify(marked.byOpening[0].parts.map(p=>[p.type,p.length,p.count]))),[["Head",40,1],["Sill",40,1],["Jamb",47,2]]);
+assert.equal(marked.byOpening[2].parts.find(p=>p.type==="Jamb").count,4);
+assert.ok(marked.stock.boards.flatMap(b=>b.cuts).every(c=>/^W[127]$/.test(c.opId)));
 const frame=api.price(block,[openings[0]]);
 assert.equal(frame.stock,null);
 assert.ok(!frame.result.rows.some(r=>r.id==="wood_bucking"));

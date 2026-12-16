@@ -412,6 +412,10 @@ export async function mountVerify(root, opts = {}) {
         <button class="vf-btn" data-vf="list">${icon("M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5")} Openings</button>
         <button class="vf-btn vf-morebtn" data-vf="more" aria-haspopup="true" aria-expanded="false">More <i>▾</i></button>
         <div class="vf-sec" role="menu">
+          <div class="vf-msec"><small>View</small><div>${[["home","House"],["unbox","Unboxed"],["top","Top"]].map(([k,t]) => `<button data-vf="${k}" data-view class="${k === "home" ? "on" : ""}">${t}</button>`).join("")}</div></div>
+          <div class="vf-msec"><small>Sizes shown</small><div><button data-l="mo" class="mo"><i></i>Masonry</button><button data-l="ro" class="ro"><i></i>Rough</button><button data-l="unit" class="unit"><i></i>Unit</button></div></div>
+          <button class="vf-btn vf-mitem" data-vf="key">Color key</button>
+          ${opts.library ? '<button class="vf-btn vf-mitem" data-vf="save-job">Save job</button>' : ""}
           ${opts.share ? `<button class="vf-btn" data-vf="share">Share</button>` : ""}
           <button class="vf-btn on" data-vf="roof">Roof</button>
           <button class="vf-btn on" data-vf="tags">Tags</button>
@@ -1061,11 +1065,11 @@ export async function mountVerify(root, opts = {}) {
       o.marks.forEach((m, j) => m.material.linewidth = (sel ? 5 : selected ? 1.4 : sizeWidth <= 820 ? 2.5 : 3.4) + (j === 2 ? .6 : 0));
     }
     for (const m of ghostables) m.material = selected ? m.userData.ghost : m.userData.solid;
-    $$(".vf-layers button").forEach(b => { b.classList.toggle("on", L[b.dataset.l]); b.disabled = !!selected && ((b.dataset.l === "mo" && !selected.mo) || (b.dataset.l === "ro" && !selected.ro)); });
+    $$(".vf-layers button, .vf-msec [data-l]").forEach(b => { b.classList.toggle("on", L[b.dataset.l]); b.disabled = !!selected && ((b.dataset.l === "mo" && !selected.mo) || (b.dataset.l === "ro" && !selected.ro)); });
     panel.querySelectorAll(".vf-row").forEach(r => r.classList.toggle("on", L[r.dataset.l] && !r.disabled));
   }
   function toggle(k) { if (selected && ((k === "mo" && !selected.mo) || (k === "ro" && !selected.ro))) return; L[k] = !L[k]; applyLayers(k); }
-  $$(".vf-layers button").forEach(b => on(b, "click", () => toggle(b.dataset.l)));
+  $$(".vf-layers button, .vf-msec [data-l]").forEach(b => on(b, "click", () => toggle(b.dataset.l)));
 
   function size() { const r = stage.getBoundingClientRect(); return { w: Math.max(1, r.width), h: Math.max(1, r.height) }; }
   function updateView() {
@@ -1215,7 +1219,7 @@ export async function mountVerify(root, opts = {}) {
   }
   function viewButtons() {
     const active = unboxed ? "unbox" : topView ? "top" : "home";
-    $$(".vf-views button").forEach(b => { b.classList.toggle("on",b.dataset.vf === active); b.setAttribute("aria-pressed",String(b.dataset.vf === active)); });
+    $$(".vf-views button, .vf-msec [data-view]").forEach(b => { b.classList.toggle("on",b.dataset.vf === active); b.setAttribute("aria-pressed",String(b.dataset.vf === active)); });
   }
   function setUnboxed(v, instant = false) {
     if (v === unboxed && !tweens.has("fold")) return;
@@ -1515,7 +1519,8 @@ export async function mountVerify(root, opts = {}) {
   const setMore = (open) => { toolsEl.classList.toggle("more-open", open); moreBtn.setAttribute("aria-expanded", String(open)); };
   on(root, "click", async e => {
     const b = e.target.closest("[data-vf]");
-    if (toolsEl.classList.contains("more-open") && (!b || b.dataset.vf !== "more")) setMore(false);   // any other tap closes the menu
+    // any other tap closes the menu, except the Sizes chips, which toggle in place
+    if (toolsEl.classList.contains("more-open") && (!b || b.dataset.vf !== "more") && !e.target.closest(".vf-msec [data-l]")) setMore(false);
     if (!b) return; const a = b.dataset.vf;
     if (a === "more") { setMore(!toolsEl.classList.contains("more-open")); return; }
     if (a === "jobs") saveJob(true);
@@ -1561,6 +1566,8 @@ export async function mountVerify(root, opts = {}) {
     else if (a === "key") { const lg = $(".vf-legend"), op = !lg.classList.contains("open"); lg.classList.toggle("open", op); b.setAttribute("aria-expanded", String(op)); }
   });
   on($(".vf-modal"), "click", e => { if (e.target.classList.contains("vf-modal")) e.target.hidden = true; });
+  // phone: the key opens from More and closes with a tap on it
+  on($(".vf-legend .vf-key"), "click", () => { if (size().w <= 820) $(".vf-legend").classList.remove("open"); });
 
   /* ---------------- WALK THE SITE ---------------- */
   const walkEl = $(".vf-walk"), sheetEl = $(".vf-sheet");
