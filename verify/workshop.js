@@ -55,6 +55,20 @@ export function orderSummary(orders) {
   return { amounts, total:complete ? amounts.reduce((s,n)=>s+n,0) : null };
 }
 
+export function installRows(rows) {
+  return rows?.filter(o=>!o.supplyOnly && !o.byOthers && o.kind!=="interior") ?? rows;
+}
+export function doorRequest(doors,selection) {
+  const cell=value=>{
+    const raw=String(value??"");
+    return '"'+(/^\s*[=+@-]/.test(raw)?"'":"")+raw.replace(/"/g,'""')+'"';
+  };
+  return [["Mark","Room","Type","Width (in)","Height (in)","Leaves","Scope","Review"],
+    ...doors.filter(d=>selection.has(d.id)).map(d=>[d.id,d.room,d.type,d.width,d.height,d.leaves,
+      "Supply only - installed by others",d.width&&d.height?"Confirm size, handing and specs":"Size required - hold for review"])]
+    .map(row=>row.map(cell).join(",")).join("\r\n");
+}
+
 export function createWorkshop(root,job,bridge,hide,library) {
   const {saved,savedPrice,defaults,choices} = bridge.setup();
   const model = modelTakeoff(job);
@@ -64,6 +78,8 @@ export function createWorkshop(root,job,bridge,hide,library) {
   const orders = job.orders || [], vendor = orderSummary(orders);
   let cost = vendor.total, active = saved ? "saved" : "model", visible=false, busy=false, message="", error="", cutView="opening";
   const draft=library?.draft;
+  const doors=job.model?.interior?.doors||[];
+  const selectedDoors=new Set(doors.filter(d=>draft?.interiorIds?.includes(d.id)).map(d=>d.id));
   if (draft) {
     if (draft.model) sources.model=draft.model;
     if (draft.schedule) sources.schedule=draft.schedule;
@@ -88,6 +104,17 @@ export function createWorkshop(root,job,bridge,hide,library) {
       <div class="qw-bhead"><b>Board ${b.n}</b><span>${b.stock/12} ft${b.drop>0?" · drop "+inch(b.drop):""}</span></div>
       ${b.cuts.map(c=>{const t=c.type.startsWith("Jamb")?"Jamb":c.type;return `<div class="qw-cut"><b class="qw-mark">${escape(c.opId)}</b><span class="qw-part ${PART[t]||""}"><i>${escape(c.type)}${c.splice?" pt "+c.splice:""}</i></span><strong>${inch(c.length)}</strong></div>`;}).join("")}</div>`).join("")}</div>`;
   const line = (k,v,sub="")=>`<div class="qw-line"><span>${escape(k)}${sub?`<small>${escape(sub)}</small>`:""}</span><b>${escape(v)}</b></div>`;
+  const doorPicker=()=>doors.length?`<details class="qw-card qw-doors">
+    <summary><h3>Interior doors</h3><b data-quantity>${selectedDoors.size} / ${doors.length}</b></summary>
+    <p>Optional supply only · Installed by others. These doors add no labor, flashing or bucking. Include their supplier price in order cost only once.</p>
+    <div class="qw-opts"><button data-all-doors>Select all</button><button data-no-doors>Clear</button></div>
+    <div class="qw-doorlist">${doors.map(d=>`<label>
+      <input type="checkbox" data-door="${escape(d.id)}" ${selectedDoors.has(d.id)?"checked":""}>
+      <span><b>${escape(d.id)} · ${escape(d.room)}</b><small>${escape(d.type)} · ${escape(d.leaves)} ${d.leaves===1?"leaf":"leaves"}</small></span>
+      <em>${d.width&&d.height?escape(d.width)+"″ × "+escape(d.height)+"″":"Verify size"}</em></label>`).join("")}</div>
+    <button data-door-csv ${selectedDoors.size?"":"disabled"}>Export selected doors (.csv)</button>
+    <p>Preliminary request for pricing. Verify dimensions, swing, handing and any rating requirements before ordering.</p>
+    </details>`:"";
   const rowHTML = (o,i) => {
     const input = (key,label,value,min,step) => `<label>${label}<input type="number" inputmode="${step===1?"numeric":"decimal"}" data-row="${key}" min="${min}" step="${step}" value="${escape(value)}" required></label>`;
     return `<div class="qw-row" data-index="${i}">
@@ -97,6 +124,7 @@ export function createWorkshop(root,job,bridge,hide,library) {
       ${input("qty","Qty",o.qty,1,1)}
       ${input("rawWidth","Width (in)",o.rawWidth,.01,"any")}${input("rawHeight","Height (in)",o.rawHeight,.01,"any")}
       ${o.isSlider||o.isBifold ? input("panels","Panels",o.panels||"",2,1) : ""}
+      ${active==="schedule"?`<label class="qw-check"><input type="checkbox" data-row="supplyOnly" ${o.supplyOnly?"checked":""}>Supply only</label>`:""}
       ${o.isSwing ? `<label class="qw-check"><input type="checkbox" data-row="flashing" ${o.flashing!==false?"checked":""}>Flashing</label>`:""}
       ${data().settings.houseType==="Block Framed" ? `<label class="qw-check"><input type="checkbox" data-row="noBuck" ${o.noBuck?"":"checked"}>Buck</label>`:""}
     </div>`;
@@ -112,6 +140,7 @@ export function createWorkshop(root,job,bridge,hide,library) {
       <button data-show title="Hide all pricing and return to the model">Show mode <span>↗</span></button>
     </header>
     <div class="qw-body"><main>
+      ${library?`<div class="qw-draft"><button data-vf="save-job">${library.cloud?"Save to account":"Save draft"}</button><small data-draft-status role="status">${library.localOnly?"This device has an older draft. Save to sync it.":library.cloud?"Private to your account":"On this device"}</small></div>`:""}
       <div class="qw-title"><div><small>PRIVATE ESTIMATE</small><h2>Installation quote</h2></div>
       <select aria-label="Quote source" data-source>${options(Object.entries(sources).map(([k,v])=>[k,v.name]),active)}</select></div>
       <section class="qw-card">
@@ -129,6 +158,7 @@ export function createWorkshop(root,job,bridge,hide,library) {
           <div class="qw-rows">${rows.map(rowHTML).join("")}</div><button data-add>+ Add opening</button></details>`:
           '<p>Using the linked job’s takeoff with current Anchor rates. Edit floors and individual openings in Anchor.</p>'}
       </section>
+      ${doorPicker()}
       <section class="qw-card"><h3>Job setup</h3><div class="qw-grid">
         ${field("constructionType","Construction")}${field("houseType","Framing")}${field("manufacturer","Manufacturer")}
         ${field("application","Installation")}${field("impact","Glass")}
@@ -142,7 +172,7 @@ export function createWorkshop(root,job,bridge,hide,library) {
     </main><aside>
       <section class="qw-card qw-price"><div data-price aria-live="polite"></div>
         <label class="qw-markup">Install markup (%)<input type="number" step=".01" min="0" max="999" data-setting="marginOverride" value="${escape(s.marginOverride)}" placeholder="Default"></label>
-        ${bridge.open?'<button class="qw-primary" data-continue>Continue in Anchor →</button><p>Open the full calculator to save, export or send. Save your 3D draft separately on this device.</p>':'<p>Preview uses default Anchor rates. Save &amp; exit keeps this estimate on this device.</p>'}
+        ${bridge.open?'<button class="qw-primary" data-continue>Continue in Anchor →</button><p>Open the full calculator to save, export or send. Save your Workshop draft separately.</p>':'<p>Preview uses default Anchor rates. Save &amp; exit keeps this estimate on this device.</p>'}
       </section>
       <section class="qw-card"><h3>Supplier orders</h3>
         ${orders.map((o,i)=>line(o.vendor,money(vendor.amounts[i]),o.quote ? "#"+o.quote : "")).join("")}
@@ -160,7 +190,7 @@ export function createWorkshop(root,job,bridge,hide,library) {
     try {
       if (root.querySelector("input:invalid:not([data-cost])")) throw new Error("Check the highlighted fields before quoting.");
       const {rows,settings} = data();
-      priced=bridge.price(settings,markRows(rows));
+      priced=bridge.price(settings,markRows(installRows(rows)));
       const {result:r,materials,procurement,stock,byOpening,yard,lumber,floors}=priced;
       const doorCount=group=>group.items.reduce((sum,d)=>sum+d.qty,0);
       const sliding=doorCount(r.slidingDoors), folding=doorCount(r.bifoldDoors);
@@ -209,13 +239,21 @@ export function createWorkshop(root,job,bridge,hide,library) {
       });
       const settings={...defaults,jobName:job.job.name,planApprovals:parsed.approvals};
       if (parsed.manufacturer) settings.manufacturer=parsed.manufacturer;
-      bridge.price(settings,parsed.rows);
+      for(const row of parsed.rows) {
+        if(/\b(?:interior|int\.? door|supply only|by others)\b/i.test(row.room||"") ||
+          doors.some(d=>String(row.room||"").split(/\s|·/)[0]===d.id))row.supplyOnly=true;
+      }
+      if(installRows(parsed.rows).length)bridge.price(settings,installRows(parsed.rows));
       sources.schedule={name:"Schedule",rows:parsed.rows,settings};
-      active="schedule"; message="Schedule loaded. Check sizes, hinged doors and framing before quoting.";
+      active="schedule"; message="Check door types, sizes and framing. Mark interior doors Supply only to exclude them from installation.";
     } catch(e) { error=e.message; message=""; }
     finally { busy=false; render(active==="schedule"); }
   }
   function edit(el) {
+    if(el.dataset.door){
+      if(el.checked)selectedDoors.add(el.dataset.door);else selectedDoors.delete(el.dataset.door);
+      updateDoors();return;
+    }
     const {settings,rows}=data();
     const value=el.type==="checkbox" ? el.checked : el.value;
     if (el.hasAttribute("data-cost")) {
@@ -237,6 +275,11 @@ export function createWorkshop(root,job,bridge,hide,library) {
     } else return;
     recalc();
   }
+  function updateDoors(){
+    $("[data-quantity]").textContent=selectedDoors.size+" / "+doors.length;
+    $("[data-door-csv]").disabled=!selectedDoors.size;
+    root.querySelectorAll("[data-door]").forEach(el=>el.checked=selectedDoors.has(el.dataset.door));
+  }
   root.oninput=e=>{ if (e.target.type==="number") edit(e.target); };
   root.onchange=e=>{
     if (e.target.hasAttribute("data-file")) read([...e.target.files]);
@@ -245,6 +288,17 @@ export function createWorkshop(root,job,bridge,hide,library) {
   root.onclick=e=>{
     const b=e.target.closest("button");
     if (!b) return;
+    if(b.hasAttribute("data-all-doors")||b.hasAttribute("data-no-doors")){
+      selectedDoors.clear();
+      if(b.hasAttribute("data-all-doors"))doors.forEach(d=>selectedDoors.add(d.id));
+      updateDoors();return;
+    }
+    if(b.hasAttribute("data-door-csv")){
+      const a=document.createElement("a");
+      a.download="interior-doors.csv";
+      a.href=URL.createObjectURL(new Blob([doorRequest(doors,selectedDoors)],{type:"text/csv;charset=utf-8"}));
+      a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);return;
+    }
     if (b.hasAttribute("data-show")) hide();
     else if (b.hasAttribute("data-browse")) $("[data-file]").click();
     else if (b.hasAttribute("data-continue") && priced) bridge.open(priced.state);
@@ -271,7 +325,7 @@ export function createWorkshop(root,job,bridge,hide,library) {
       if (busy) throw new Error("Wait for the schedule to finish reading.");
       const keys=["manufacturer","application","constructionType","houseType","impact","stories","liftDays","liftEnabled","includeBucking","marginOverride","trimEnabled","permitEnabled","blockSealerEnabled"];
       const overrides=saved?Object.fromEntries(keys.map(k=>[k,saved[k]])):null;
-      return {active,model:sources.model,schedule:sources.schedule,overrides,cost};
+      return {active,model:sources.model,schedule:sources.schedule,overrides,cost,interiorIds:[...selectedDoors]};
     },
     show(){bridge.check?.();visible=true;render();root.scrollTop=0;},
     hide(){visible=false;root.replaceChildren();priced=null;}

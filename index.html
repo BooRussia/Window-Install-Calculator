@@ -28133,13 +28133,15 @@ async function openVerify(slug, view) {
       _verifyEnsureCss();
       const owner=currentUser.id;
       s.innerHTML='<div style="padding:32px;color:white">Opening 3D quotes…</div>';
-      const [{showDashboard},{data,error}]=await Promise.all([
+      const [{showDashboard},{data,error},draftTimes]=await Promise.all([
         import("./verify/dashboard.js"),
-        sb.from("verify_jobs").select("id,slug,data,verify_checks(opening_id,status)").eq("user_id",owner).order("updated_at",{ascending:false})
+        sb.from("verify_jobs").select("id,slug,data,verify_checks(opening_id,status)").eq("user_id",owner).order("updated_at",{ascending:false}),
+        !isCrewAccount() && !isAccountLapsed() ? sb.from("verify_workshop_drafts").select("verify_id,saved_at") : null
       ]);
       if(error) throw error;
       if(currentUser?.id!==owner || s.classList.contains("hidden")) return;
-      const entries=(data||[]).map(row=>({id:row.id,slug:row.slug,remote:true,data:row.data,
+      const times=new Map((draftTimes?.data||[]).map(d=>[d.verify_id,Date.parse(d.saved_at)]));
+      const entries=(data||[]).map(row=>({id:row.id,slug:row.slug,remote:true,data:row.data,cloudSaved:times.get(row.id),
         results:Object.fromEntries((row.verify_checks||[]).map(c=>[c.opening_id,c]))}));
       _verifyApp=await showDashboard(s,{scope:owner,entries,theme:_verifyTheme(),close:closeVerify,
         workshop:!isCrewAccount() && !isAccountLapsed() ? verifyQuoteBridge(null,owner) : null,
@@ -28178,10 +28180,11 @@ async function openVerify(slug, view) {
     const theme = _verifyTheme();
     const workshop = !isCrewAccount() && !isAccountLapsed() && view !== "supplier"
       ? verifyQuoteBridge(vj.job_id,currentUser.id) : null;
-    const library = workshop ? await (await import("./verify/dashboard.js")).jobLibrary(currentUser.id,vj.id,()=>{
+    const libraryModule=workshop ? await import("./verify/dashboard.js") : null;
+    const library = workshop ? await libraryModule.jobLibrary(currentUser.id,vj.id,()=>{
       history.replaceState({verify:null},"",VERIFY_HASH);
       return openVerify(null);
-    }) : null;
+    },undefined,libraryModule.accountDrafts(sb,workshop.check)) : null;
     _verifyApp = await mod.mountVerify(s, { jobData: vj.data, store, theme, workshop, library, reviews: reviewError ? null : reviews, saveReview, initialTab: view === "order" ? "order" : "3d", initialView: view, onClose: closeVerify, share: _verifyOwnerShare(vj.id), onSunMode: _verifySunMode, resume: _verifyTakeResume() });
     _verifySlug = slug; _verifyCtx = { id: vj.id, store };
     if (view === "walk") _verifyApp.startWalk(0);

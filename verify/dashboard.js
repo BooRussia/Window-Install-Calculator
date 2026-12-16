@@ -23,12 +23,52 @@ function transaction(scope,id,change) {
   });
 }
 
-export async function jobLibrary(scope,id,back,extra=()=>({})) {
-  const prior=await transaction(scope,id);
-  const library={draft:prior?.quote,back,async save(quote) {
-    await transaction(scope,id,{...extra(),quote,saved:Date.now()});
-    library.draft=quote;
-  }};
+// Compare the revision read at open with the one still on the server. A
+// second phone must never silently replace edits from another device.
+export function accountDrafts(client,check) {
+  function table() { check(); return client.from("verify_workshop_drafts"); }
+  return {
+    async read(id) {
+      const {data,error}=await table().select("draft,revision,saved_at").eq("verify_id",id).maybeSingle();
+      if(error) throw error;
+      check();
+      return data;
+    },
+    async write(id,quote,revision) {
+      const query=revision ? table().update({draft:quote}).eq("verify_id",id).eq("revision",revision)
+        : table().insert({verify_id:id,draft:quote});
+      const {data,error}=await query.select("revision,saved_at").maybeSingle();
+      if(error?.code==="23505" || (!error&&!data))throw new Error("A newer draft is saved on another device. Reopen the job to load it. Your changes have not replaced it.");
+      if(error)throw new Error("Could not save to Anchor. Check the connection and retry.");
+      return data;
+    }
+  };
+}
+
+export async function jobLibrary(scope,id,back,extra=()=>({}),cloud=null) {
+  const [prior,remote]=await Promise.all([
+    transaction(scope,id).catch(e=>{if(!cloud)throw e;return null;}),
+    cloud?.read(id).catch(()=>undefined)
+  ]);
+  let revision=remote?.revision;
+  const cache=async(quote,stamp)=>transaction(scope,id,{...extra(),quote,saved:Date.now(),revision:stamp});
+  const library={draft:remote?.draft ?? prior?.quote,back,cloud:!!cloud,offline:!!cloud && remote===undefined,
+    async save(quote) {
+      if(cloud){
+        if(!quote)return;
+        if(library.offline)throw new Error("Account storage was unavailable at open. Reopen the job when connected before editing.");
+        const saved=await cloud.write(id,quote,revision);
+        revision=saved.revision;
+        library.draft=structuredClone(quote);
+        await cache(quote,revision).catch(()=>{});
+      } else {
+        await cache(quote);
+        library.draft=structuredClone(quote);
+      }
+    }};
+  // A device-only draft predating sync can be recovered when the account
+  // has none. Never write during a read or auto-replace another device.
+  library.localOnly=!!cloud && remote===null && !!prior?.quote;
   return library;
 }
 
@@ -117,7 +157,7 @@ export async function showDashboard(root,{scope,entries=[],workshop,close,theme=
       <div class="qd-message" hidden role="alert"></div>
       <div class="qd-bar"><b>Jobs <span>${items.length}</span></b><input type="search" placeholder="Search jobs" aria-label="Search jobs"></div>
       <div class="qd-grid"></div><p class="qd-empty" hidden>No matching 3D jobs.</p>
-      <footer>${saveModel?"Import an Anchor 3D model (.json) to your private account. Workshop drafts stay on this device.":"Imported models and Workshop drafts are saved on this device. Import an Anchor 3D model (.json) to add a job."}</footer>
+      <footer>${saveModel?"Import an Anchor 3D model (.json) to your private account. Save Workshop drafts to your account to use them on other devices.":"Imported models and Workshop drafts are saved on this device. Import an Anchor 3D model (.json) to add a job."}</footer>
       </main></section>`;
     const grid=$(".qd-grid"),search=$(".qd-bar input"),picker=$(".qd-title input");
     if(close) $("[data-qd-close]").onclick=close;
@@ -154,7 +194,7 @@ export async function showDashboard(root,{scope,entries=[],workshop,close,theme=
       card.className="qd-card";
       card.innerHTML=`<div class="qd-img"><span>Rendering model…</span><em>${data.job.planOnly||!data.orders?.length?"Plan only":"Orders attached"}</em></div>
       <div class="qd-info"><h2></h2><p>${windows} windows · ${ops.length-windows} doors</p><span aria-hidden="true">↗</span></div>
-      <div class="qd-foot"><span>${checked?checked+" / "+ops.length+" checked":ops.length+" openings"}</span><span>${draft?.saved?"Saved "+dateLabel(draft.saved):item.remote?"Anchor job":"Ready to review"}</span></div>`;
+      <div class="qd-foot"><span>${checked?checked+" / "+ops.length+" checked":ops.length+" openings"}</span><span>${item.cloudSaved?"Saved "+dateLabel(item.cloudSaved):draft?.saved?"Saved "+dateLabel(draft.saved):item.remote?"Anchor job":"Ready to review"}</span></div>`;
       card.querySelector("h2").textContent=data.job.name||"Untitled model";
       card.onclick=()=>open(item).catch(fault);
       grid.append(card);return card;
