@@ -464,6 +464,9 @@ export async function mountVerify(root, opts = {}) {
         <div class="vf-ztrack" role="slider" aria-label="Zoom" aria-valuemin="0" aria-valuemax="100" tabindex="0"><i></i><b></b></div>
         <button data-bp-zoom="-1" aria-label="Zoom out">−</button>
         <button data-bp="fit" class="fit" title="Fit the whole house" aria-label="Fit the whole house">${icon("M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5")}</button>
+        <button data-bp="rot" class="tool" title="Turn the plan 90°" aria-label="Turn the plan a quarter turn">${icon("M4 12a8 8 0 1 0 2.4-5.7M4 4v4.5h4.5")}</button>
+        ${M.plan || opts.savePlan ? `<button data-bp="level" class="tool" aria-expanded="false" title="Floor plan strength" aria-label="Floor plan strength"${M.plan ? "" : " hidden"}>${icon("M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18zM12 3v18M12 7.5h4.5M12 12h6M12 16.5h4.5")}</button>
+        <div class="vf-bplevel" hidden><span>Plan lines</span><input type="range" min="10" max="100" step="5" aria-label="Floor plan strength"><output></output></div>` : ""}
       </div>
       <div class="vf-bphint" role="status" hidden></div>
       <div class="vf-bpcard" role="dialog" aria-label="Opening details" hidden></div>
@@ -1058,8 +1061,10 @@ export async function mountVerify(root, opts = {}) {
   }
   /* ---- floor plan overlay ---- */
   const planMod = M.plan || opts.savePlan ? await import("./plan.js") : null;
+  const LEVEL_KEY = "anchor_verify_plan_level";
+  let planLevel = (() => { try { const v = Number(localStorage.getItem(LEVEL_KEY)); return v >= .1 && v <= 1 ? v : .82; } catch (_) { return .82; } })();
   const planMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({
-    transparent: true, depthWrite: false, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 }));
+    transparent: true, opacity: planLevel, depthWrite: false, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 }));
   planMesh.rotation.x = -Math.PI / 2; planMesh.visible = false; planMesh.renderOrder = 1; scene.add(planMesh);
   let planReady = false;
   function setPlan(plan) {
@@ -1069,7 +1074,7 @@ export async function mountVerify(root, opts = {}) {
       const img = new Image();
       img.onload = () => {
         if (disposed) return res(false);
-        const tex = new THREE.CanvasTexture(planMod.keyPlan(img));
+        const tex = new THREE.CanvasTexture(planMod.keyPlan(img, undefined, 1));
         tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
         const old = planMesh.material.map; planMesh.material.map = tex; planMesh.material.needsUpdate = true; if (old) old.dispose();
         planMesh.scale.set(plan.w, plan.h, 1);
@@ -1146,7 +1151,18 @@ export async function mountVerify(root, opts = {}) {
 
   /* ---- Blueprint mode: locked top-down plan you slide with one finger ---- */
   var bpPins = null, fixOnly = false;
-  let bp = false, modelHidden = false, bpSaved = null, bpNear = 8, bpFar = 200, zoomDrag = false;
+  let bp = false, modelHidden = false, bpSaved = null, bpNear = 8, bpFar = 200, zoomDrag = false, bpRot = 0, lastTap = null;
+  // straight down, turned bpRot quarter-turns; screen "down" points along the tiny horizontal lean
+  const bpDir = (r = bpRot) => new THREE.Vector3(Math.sin(r * Math.PI / 2) * .001, 1, Math.cos(r * Math.PI / 2) * .001).normalize();
+  const bpDown = () => new THREE.Vector3(Math.sin(bpRot * Math.PI / 2), 0, Math.cos(bpRot * Math.PI / 2));
+  const bpRight = () => new THREE.Vector3(Math.cos(bpRot * Math.PI / 2), 0, -Math.sin(bpRot * Math.PI / 2));
+  const VIEW_KEY = "anchor_verify_bpview_" + job.job.slug;
+  function saveBpView() {
+    if (!bp) return;
+    const T = controls.target;
+    try { localStorage.setItem(VIEW_KEY, JSON.stringify({ x: +T.x.toFixed(2), z: +T.z.toFixed(2), d: +camDist().toFixed(2), r: bpRot })); } catch (_) {}
+  }
+  const loadBpView = () => { try { const v = JSON.parse(localStorage.getItem(VIEW_KEY)); return v && [v.x, v.z, v.d].every(Number.isFinite) ? v : null; } catch (_) { return null; } };
   const bpBar = $(".vf-bpbar"), zoomEl = $(".vf-zoom"), ztrack = $(".vf-ztrack");
   const BP_PTS = M.outline.map(p => W(p[0], p[1], 0)).concat(M.plan ? [W(M.plan.x, M.plan.y), W(M.plan.x + M.plan.w, M.plan.y + M.plan.h)] : []);
   // a light sheet under the plan when the house is hidden, so the lines read in every theme
@@ -1168,18 +1184,58 @@ export async function mountVerify(root, opts = {}) {
     if (animate) flyTo(pos, controls.target.clone(), 260); else { tweens.delete("cam"); camera.position.copy(pos); }
     syncZoom(); invalidate();
   }
-  function bpFit() {
+  function bpFitView() {
     const T = HOME_T.clone(); T.y = 0;
-    let pos = fitPos(T, flatDir, BP_PTS, 30);
-    // phones: the zoom column takes the right edge, so fit the house into the space left of it
+    const dir = bpDir();
+    let pos = fitPos(T, dir, BP_PTS, 30);
+    // phones: the zoom column takes the right edge, so fit the house (and its pins) into the space left of it
     const sz = size();
     if (sz.w <= 820) {
-      const col = 64, d = pos.distanceTo(T) * sz.w / (sz.w - col), perPx = 2 * d * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / sz.h;
-      T.x += col / 2 * perPx; pos = T.clone().addScaledVector(flatDir, d);
+      const col = 64, d = pos.distanceTo(T) * sz.w / (sz.w - col - 24), perPx = 2 * d * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / sz.h;
+      T.addScaledVector(bpRight(), col / 2 * perPx); pos = T.clone().addScaledVector(dir, d);
     }
     bpFar = Math.max(60, pos.distanceTo(T) * 1.7); bpNear = 7;
     controls.minDistance = bpNear * .95; controls.maxDistance = bpFar * 1.02;
-    flyTo(pos, T, 600);
+    return { pos, T };
+  }
+  function bpFit() { const v = bpFitView(); flyTo(v.pos, v.T, 600); }
+  // quarter-turn about the current centre, keeping the zoom
+  function bpTurn() {
+    const a0 = bpRot, d = camDist(), wasFit = zoomT(d) < .15, T0 = controls.target.clone();
+    bpRot = (bpRot + 3) % 4;   // a quarter-turn anticlockwise: the front (drawn on the left) comes to the bottom first
+    const fit = wasFit ? bpFitView() : null;   // zoomed out: re-fit the house for its new shape on screen
+    tweens.delete("cam");
+    tween("turn", 480, k => {
+      const e = ease.io(k);
+      if (fit) controls.target.lerpVectors(T0, fit.T, e);
+      camera.position.copy(controls.target).addScaledVector(bpDir(a0 - e), fit ? d + (fit.pos.distanceTo(fit.T) - d) * e : d);
+    }, saveBpView);
+    invalidate();
+  }
+  // double-tap: zoom in on the tapped spot (or back out to the whole house when fully in)
+  function bpDoubleTap() {
+    const P = new THREE.Vector3(); if (!ray.ray.intersectPlane(GROUND, P)) return;
+    const d0 = camDist(), t0 = zoomT(d0);
+    if (t0 > .93) { bpFit(); return; }
+    const t1 = Math.min(1, t0 + .25), d1 = bpFar * Math.pow(bpNear / bpFar, t1), k = d1 / d0;
+    const T = P.clone().lerp(controls.target, k); T.y = controls.target.y;
+    flyTo(T.clone().addScaledVector(camera.position.clone().sub(controls.target).normalize(), d1), T, 320);
+  }
+  function setPlanLevel(v) {
+    planLevel = Math.max(.1, Math.min(1, v)); planMesh.material.opacity = planLevel;
+    try { localStorage.setItem(LEVEL_KEY, String(planLevel)); } catch (_) {}
+    if (!planOn) setPlanOn(true);
+    syncLevel(); invalidate();
+  }
+  function syncLevel() {
+    const box = zoomEl.querySelector(".vf-bplevel"); if (!box) return;
+    const pct = Math.round(planLevel * 100);
+    box.querySelector("input").value = pct; box.querySelector("output").textContent = pct + "%";
+  }
+  function showLevel(v) {
+    const box = zoomEl.querySelector(".vf-bplevel"), b = zoomEl.querySelector('[data-bp="level"]'); if (!box) return;
+    box.hidden = !v; b.classList.toggle("on", v); b.setAttribute("aria-expanded", String(v));
+    if (v) syncLevel();
   }
   function setModelHidden(v) {
     modelHidden = v && !!M.plan;
@@ -1195,6 +1251,7 @@ export async function mountVerify(root, opts = {}) {
     const pb = bpBar.querySelector('[data-bp="plan"]'), mb = bpBar.querySelector('[data-bp="model"]');
     if (pb) { pb.hidden = !M.plan; pb.setAttribute("aria-pressed", String(planOn)); pb.classList.toggle("on", planOn); }
     if (mb) mb.hidden = !M.plan;
+    const lb = zoomEl.querySelector('[data-bp="level"]'); if (lb) lb.hidden = !M.plan;
   }
   function syncPins() {
     if (!bpPins) return;
@@ -1222,10 +1279,18 @@ export async function mountVerify(root, opts = {}) {
       controls.mouseButtons.LEFT = THREE.MOUSE.PAN; controls.touches.ONE = THREE.TOUCH.PAN; controls.touches.TWO = THREE.TOUCH.DOLLY_PAN;
       $(".vf").classList.add("blueprint"); bpBar.hidden = false; zoomEl.hidden = false;
     }
-    syncPlanChip(); syncPins(); bpFit();
+    syncPlanChip(); syncPins();
+    const saved = loadBpView();
+    if (saved) {
+      bpRot = ((saved.r | 0) % 4 + 4) % 4;
+      bpFitView();
+      const T = new THREE.Vector3(saved.x, 0, saved.z), d = Math.max(bpNear, Math.min(bpFar, saved.d));
+      flyTo(T.clone().addScaledVector(bpDir(), d), T, 600);
+    } else bpFit();
   }
   function leaveBlueprint() {
     if (!bp) return;
+    saveBpView(); clearTimeout(saveBpT); showLevel(false);
     bp = false; if (modelHidden) setModelHidden(false);
     setMeasuring(false); closeCard(); syncPins();
     controls.enableRotate = true;
@@ -1266,8 +1331,8 @@ export async function mountVerify(root, opts = {}) {
     if (fly) {
       const T = pinPos(o).setY(0), d = Math.max(controls.minDistance * 1.05, bpFar / 1.7 * .42), sz = size();
       // phones: the card covers the lower half, so put the opening in the upper part of the screen
-      if (sz.w <= 820) T.z += sz.h * .25 * 2 * d * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / sz.h;
-      flyTo(T.clone().addScaledVector(flatDir, d), T, 650);
+      if (sz.w <= 820) T.addScaledVector(bpDown(), sz.h * .25 * 2 * d * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / sz.h);
+      flyTo(T.clone().addScaledVector(bpDir(), d), T, 650);
     }
   }
   function closeCard() { if (!pinSel) return; pinSel = null; card.hidden = true; syncPins(); invalidate(); }
@@ -1311,7 +1376,8 @@ export async function mountVerify(root, opts = {}) {
     openPin(o, true);
   });
   function setFixOnly(v) { fixOnly = v; const b = bpBar.querySelector('[data-bp="fix"]'); b.classList.toggle("on", v); b.setAttribute("aria-pressed", String(v)); syncPins(); invalidate(); }
-  on(controls, "change", syncZoom);
+  let saveBpT = 0;
+  on(controls, "change", () => { syncZoom(); if (bp) { clearTimeout(saveBpT); saveBpT = setTimeout(saveBpView, 500); } });
   on(bpBar, "click", e => {
     const b = e.target.closest("[data-bp]"); if (!b) return;
     const k = b.dataset.bp;
@@ -1321,7 +1387,15 @@ export async function mountVerify(root, opts = {}) {
     else if (k === "fix") { setFixOnly(!fixOnly); if (fixOnly && pinSel && siteKey(walkState.results[pinSel.id]) !== "bad") closeCard(); }
     else if (k === "done") { leaveBlueprint(); goHome(); }
   });
-  on(zoomEl, "click", e => { if (e.target.closest('[data-bp="fit"]')) { bpFit(); return; } const b = e.target.closest("[data-bp-zoom]"); if (b) zoomTo(zoomT(camDist()) + Number(b.dataset.bpZoom) * .14, true); });
+  on(zoomEl, "click", e => {
+    const t = e.target.closest("[data-bp]")?.dataset.bp;
+    if (t === "fit") { bpFit(); return; }
+    if (t === "rot") { bpTurn(); return; }
+    if (t === "level") { showLevel(zoomEl.querySelector(".vf-bplevel").hidden); return; }
+    const b = e.target.closest("[data-bp-zoom]"); if (b) zoomTo(zoomT(camDist()) + Number(b.dataset.bpZoom) * .14, true);
+  });
+  const levelIn = zoomEl.querySelector(".vf-bplevel input");
+  if (levelIn) on(levelIn, "input", () => setPlanLevel(Number(levelIn.value) / 100));
   const zoomAt = e => { const r = ztrack.getBoundingClientRect(); zoomTo(1 - (e.clientY - r.top) / r.height, false); };
   on(ztrack, "pointerdown", e => { zoomDrag = true; ztrack.setPointerCapture(e.pointerId); zoomAt(e); e.preventDefault(); });
   on(ztrack, "pointermove", e => { if (zoomDrag) zoomAt(e); });
@@ -2260,7 +2334,12 @@ export async function mountVerify(root, opts = {}) {
   on(renderer.domElement, "pointerup", e => {
     if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6) return;
     toPtr(e); ray.setFromCamera(ptr, camera);
-    if(bp){ if(measuring)measureTap(); else closeCard(); return; }
+    if(bp){
+      if(measuring){measureTap();return;}
+      const now=performance.now();
+      if(lastTap&&now-lastTap.t<350&&Math.hypot(e.clientX-lastTap.x,e.clientY-lastTap.y)<36){lastTap=null;bpDoubleTap();return;}
+      lastTap={t:now,x:e.clientX,y:e.clientY}; closeCard(); showLevel(false); return;
+    }
     if(inside){
       const door=ray.intersectObjects(interior.hits,false)[0]?.object.userData.door;
       if(door)showInside(door);
@@ -2275,7 +2354,7 @@ export async function mountVerify(root, opts = {}) {
     if (tab === "workshop") { setTab(returnTab); return; }
     if (inside) {leaveInside();goHome();return;}
     if (elevAt >= 0) {leaveElev();goHome();return;}
-    if (bp) { if (pinSel) {closeCard();return;} if (measuring) {setMeasuring(false);return;} leaveBlueprint();goHome();return;}
+    if (bp) { const lv = zoomEl.querySelector(".vf-bplevel"); if (lv && !lv.hidden) {showLevel(false);return;} if (pinSel) {closeCard();return;} if (measuring) {setMeasuring(false);return;} leaveBlueprint();goHome();return;}
     if (toolsEl.classList.contains("more-open")) { setMore(false); return; }
     if (!$(".vf-modal").hidden) { $(".vf-modal").hidden = true; return; }
     if (list.classList.contains("show")) { list.classList.remove("show"); return; }
