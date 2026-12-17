@@ -463,11 +463,15 @@ export async function mountVerify(root, opts = {}) {
         <button data-bp-zoom="1" aria-label="Zoom in">+</button>
         <div class="vf-ztrack" role="slider" aria-label="Zoom" aria-valuemin="0" aria-valuemax="100" tabindex="0"><i></i><b></b></div>
         <button data-bp-zoom="-1" aria-label="Zoom out">−</button>
+        <button data-bp="fit" class="fit" title="Fit the whole house" aria-label="Fit the whole house">${icon("M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5")}</button>
       </div>
+      <div class="vf-bphint" role="status" hidden></div>
+      <div class="vf-bpcard" role="dialog" aria-label="Opening details" hidden></div>
       <div class="vf-bpbar" hidden>
-        <button data-bp="fit" title="Fit the whole house">${icon("M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5")}<span>Fit</span></button>
-        ${M.plan || opts.savePlan ? `<button data-bp="model" aria-pressed="false" title="Hide the house to see only the floor plan"${M.plan ? "" : " hidden"}>${icon("M3 10l9-7 9 7v11H3z")}<span>Hide house</span></button>
-        <button data-bp="plan" aria-pressed="true" title="Floor plan on or off"${M.plan ? "" : " hidden"}>${icon("M4 4h16v16H4zM4 12h8M12 4v16")}<span>Plan</span></button>` : ""}
+        <label class="vf-bpfind" title="Find an opening">${icon("M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM20 20l-4.8-4.8")}<span>Find</span><select data-bp-find aria-label="Find an opening"></select></label>
+        <button data-bp="measure" aria-pressed="false" title="Tap two points to measure">${icon("M3 16.5L16.5 3 21 7.5 7.5 21zM7.5 12l2 2M10.5 9l2 2M13.5 6l2 2")}<span>Measure</span></button>
+        <button data-bp="fix" aria-pressed="false" title="Show only openings that need fixing">${icon("M5 21V4M5 4h11l-2 4 2 4H5")}<span>To fix <em>0</em></span></button>
+        ${M.plan || opts.savePlan ? `<button data-bp="model" aria-pressed="false" title="Hide the house to see only the floor plan"${M.plan ? "" : " hidden"}>${icon("M3 10l9-7 9 7v11H3z")}<span>Hide house</span></button>` : ""}
         <button data-bp="done" class="done">Done</button>
       </div>
       <div class="vf-progress"></div>
@@ -1141,6 +1145,7 @@ export async function mountVerify(root, opts = {}) {
   }
 
   /* ---- Blueprint mode: locked top-down plan you slide with one finger ---- */
+  var bpPins = null, fixOnly = false;
   let bp = false, modelHidden = false, bpSaved = null, bpNear = 8, bpFar = 200, zoomDrag = false;
   const bpBar = $(".vf-bpbar"), zoomEl = $(".vf-zoom"), ztrack = $(".vf-ztrack");
   const BP_PTS = M.outline.map(p => W(p[0], p[1], 0)).concat(M.plan ? [W(M.plan.x, M.plan.y), W(M.plan.x + M.plan.w, M.plan.y + M.plan.h)] : []);
@@ -1165,7 +1170,13 @@ export async function mountVerify(root, opts = {}) {
   }
   function bpFit() {
     const T = HOME_T.clone(); T.y = 0;
-    const pos = fitPos(T, flatDir, BP_PTS, 30);
+    let pos = fitPos(T, flatDir, BP_PTS, 30);
+    // phones: the zoom column takes the right edge, so fit the house into the space left of it
+    const sz = size();
+    if (sz.w <= 820) {
+      const col = 64, d = pos.distanceTo(T) * sz.w / (sz.w - col), perPx = 2 * d * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / sz.h;
+      T.x += col / 2 * perPx; pos = T.clone().addScaledVector(flatDir, d);
+    }
     bpFar = Math.max(60, pos.distanceTo(T) * 1.7); bpNear = 7;
     controls.minDistance = bpNear * .95; controls.maxDistance = bpFar * 1.02;
     flyTo(pos, T, 600);
@@ -1185,6 +1196,19 @@ export async function mountVerify(root, opts = {}) {
     if (pb) { pb.hidden = !M.plan; pb.setAttribute("aria-pressed", String(planOn)); pb.classList.toggle("on", planOn); }
     if (mb) mb.hidden = !M.plan;
   }
+  function syncPins() {
+    if (!bpPins) return;
+    let nBad = 0;
+    for (const p of bpPins) {
+      const k = siteKey(walkState.results[p.o.id]); if (k === "bad") nBad++;
+      p.el.className = "vf-pin s-" + k + (p.o === pinSel ? " sel" : "");
+      p.el.setAttribute("aria-label", `${p.o.id}, ${p.o.room || p.o.name}, ${STATUS_TXT[k]}`);
+      p.obj.visible = bp && (!fixOnly || k === "bad");
+    }
+    const fb = bpBar.querySelector('[data-bp="fix"] em'); if (fb) { fb.textContent = nBad; fb.classList.toggle("zero", !nBad); }
+    if (pinSel && !card.hidden) renderCard();
+    invalidate();
+  }
   function enterBlueprint() {
     if (inside) leaveInside(); leaveElev();
     if (unboxed || tweens.has("fold")) setUnboxed(false, true);
@@ -1198,27 +1222,106 @@ export async function mountVerify(root, opts = {}) {
       controls.mouseButtons.LEFT = THREE.MOUSE.PAN; controls.touches.ONE = THREE.TOUCH.PAN; controls.touches.TWO = THREE.TOUCH.DOLLY_PAN;
       $(".vf").classList.add("blueprint"); bpBar.hidden = false; zoomEl.hidden = false;
     }
-    syncPlanChip(); bpFit();
+    syncPlanChip(); syncPins(); bpFit();
   }
   function leaveBlueprint() {
     if (!bp) return;
     bp = false; if (modelHidden) setModelHidden(false);
+    setMeasuring(false); closeCard(); syncPins();
     controls.enableRotate = true;
     Object.assign(controls.mouseButtons, { LEFT: bpSaved.L }); Object.assign(controls.touches, { ONE: bpSaved.T1, TWO: bpSaved.T2 });
     controls.minDistance = bpSaved.min; controls.maxDistance = bpSaved.max;
     $(".vf").classList.remove("blueprint"); bpBar.hidden = true; zoomEl.hidden = true;
     topView = false; viewButtons(); invalidate();
   }
+  // opening pins coloured by the site walk; tap one for its card
+  const card = $(".vf-bpcard"), bpHint = $(".vf-bphint"), findSel = $("[data-bp-find]");
+  let pinSel = null, measuring = false, mPts = [];
+  const pinGroup = new THREE.Group(), mGroup = new THREE.Group(); scene.add(pinGroup, mGroup);
+  const GROUND = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  const pinPos = o => W(o.el.a[0] + o.el.dir.x * o.u, o.el.a[1] + o.el.dir.z * o.u, 0).addScaledVector(o.n, 1.6).setY(.1);
+  const STATUS_TXT = { ok: "Verified", big: "Verified · opening bigger than plan", bad: "Needs fixing", none: "Not checked yet" };
+  bpPins = OPS.filter(o => o.el && o.n).map(o => {
+    const el = document.createElement("button"); el.type = "button"; el.className = "vf-pin"; el.textContent = o.id;
+    el.addEventListener("click", e => { e.stopPropagation(); if (!measuring) openPin(o, false); });
+    const obj = new CSS2DObject(el); obj.position.copy(pinPos(o)); obj.visible = false; pinGroup.add(obj);
+    return { o, obj, el };
+  });
+  findSel.innerHTML = `<option value="">Find an opening…</option>` + [["Doors", o => o.kind !== "window"], ["Windows", o => o.kind === "window"]].map(([lab, f]) => {
+    const list = OPS.filter(o => o.el && f(o)); return list.length ? `<optgroup label="${lab}">${list.map(o => `<option value="${esc(o.id)}">${esc(o.id)} · ${esc(o.room || o.name)}</option>`).join("")}</optgroup>` : "";
+  }).join("");
+  function renderCard() {
+    const o = pinSel; if (!o) { card.hidden = true; return; }
+    const r = walkState.results[o.id], k = siteKey(r);
+    const why = k === "bad" ? reasonsOf(r).map(t => REASON_LABEL[t] || "Other") : [];
+    const sizes = [["Masonry", o.mo], ["Rough", o.ro], ["Unit", o.unit]].filter(x => x[1]).map(([l, z]) => `<div><small>${l}</small><b>${pair(z)}</b></div>`).join("");
+    card.innerHTML = `<div class="h"><span class="vf-pin s-${k}">${esc(o.id)}</span><div class="t"><b>${esc(o.room || o.name)}</b><span class="st s-${k}">${STATUS_TXT[k]}</span></div><button class="x" data-bpc="close" aria-label="Close">×</button></div>
+      ${why.length ? `<div class="why">${why.map(esc).join(" · ")}</div>` : ""}${r?.note ? `<div class="note">${esc(r.note)}</div>` : ""}
+      <div class="sz">${sizes}</div>${r && (r.w || r.h) ? `<div class="meas">Measured on site: ${esc(r.w || "?")}" × ${esc(r.h || "?")}"</div>` : ""}
+      <button class="go" data-bpc="open">Open in 3D</button>`;
+    card.hidden = false;
+  }
+  function openPin(o, fly) {
+    pinSel = o; syncPins(); renderCard();
+    if (fly) {
+      const T = pinPos(o).setY(0), d = Math.max(controls.minDistance * 1.05, bpFar / 1.7 * .42), sz = size();
+      // phones: the card covers the lower half, so put the opening in the upper part of the screen
+      if (sz.w <= 820) T.z += sz.h * .25 * 2 * d * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / sz.h;
+      flyTo(T.clone().addScaledVector(flatDir, d), T, 650);
+    }
+  }
+  function closeCard() { if (!pinSel) return; pinSel = null; card.hidden = true; syncPins(); invalidate(); }
+  function hint(t) { bpHint.hidden = !t; bpHint.textContent = t || ""; }
+  function clearMeasure() {
+    mPts = [];
+    for (const c of [...mGroup.children]) { mGroup.remove(c); c.geometry?.dispose(); if (c.material) { lineMats.splice(lineMats.indexOf(c.material) >>> 0, 1); c.material.dispose(); } }
+    invalidate();
+  }
+  function setMeasuring(v) {
+    measuring = v; clearMeasure();
+    const b = bpBar.querySelector('[data-bp="measure"]'); b.classList.toggle("on", v); b.setAttribute("aria-pressed", String(v));
+    $(".vf").classList.toggle("measuring", v);
+    if (v) closeCard();
+    hint(v ? "Tap the first point" : "");
+  }
+  function measureTap() {
+    const P = new THREE.Vector3(); if (!ray.ray.intersectPlane(GROUND, P)) return;
+    if (mPts.length >= 2) clearMeasure();
+    const len = (a, b) => ftin(Math.round(a.distanceTo(b) * 24) / 2);   // nearest 1/2 inch
+    P.y = .12; mPts.push(P);
+    const dot = document.createElement("div"); dot.className = "vf-meas dot"; const d = new CSS2DObject(dot); d.position.copy(P); mGroup.add(d);
+    if (mPts.length === 2) {
+      const [a, b] = mPts, mat = lmat(0xf5b301, 4), sz = size(); mat.resolution.set(sz.w, sz.h);
+      const line = segs([a.x, a.y, a.z, b.x, b.y, b.z], mat); mGroup.add(line);
+      const lab = document.createElement("div"); lab.className = "vf-meas lab"; lab.textContent = len(a, b);
+      const lo = new CSS2DObject(lab); lo.position.copy(a).lerp(b, .5); mGroup.add(lo);
+      hint(len(a, b) + " · tap to measure again");
+    } else hint("Tap the second point");
+    invalidate();
+  }
+  on(card, "click", e => {
+    const k = e.target.closest("[data-bpc]")?.dataset.bpc; if (!k) return;
+    if (k === "close") closeCard();
+    else if (k === "open") { const o = pinSel; closeCard(); leaveBlueprint(); select(o); }
+  });
+  on(findSel, "change", () => {
+    const o = OPS.find(x => x.id === findSel.value); findSel.value = ""; if (!o) return;
+    if (measuring) setMeasuring(false);
+    if (fixOnly && siteKey(walkState.results[o.id]) !== "bad") setFixOnly(false);
+    openPin(o, true);
+  });
+  function setFixOnly(v) { fixOnly = v; const b = bpBar.querySelector('[data-bp="fix"]'); b.classList.toggle("on", v); b.setAttribute("aria-pressed", String(v)); syncPins(); invalidate(); }
   on(controls, "change", syncZoom);
   on(bpBar, "click", e => {
     const b = e.target.closest("[data-bp]"); if (!b) return;
     const k = b.dataset.bp;
     if (k === "fit") bpFit();
     else if (k === "model") setModelHidden(!modelHidden);
-    else if (k === "plan") { setPlanOn(!planOn); if (!planOn && modelHidden) setModelHidden(false); syncPlanChip(); }
+    else if (k === "measure") setMeasuring(!measuring);
+    else if (k === "fix") { setFixOnly(!fixOnly); if (fixOnly && pinSel && siteKey(walkState.results[pinSel.id]) !== "bad") closeCard(); }
     else if (k === "done") { leaveBlueprint(); goHome(); }
   });
-  on(zoomEl, "click", e => { const b = e.target.closest("[data-bp-zoom]"); if (b) zoomTo(zoomT(camDist()) + Number(b.dataset.bpZoom) * .14, true); });
+  on(zoomEl, "click", e => { if (e.target.closest('[data-bp="fit"]')) { bpFit(); return; } const b = e.target.closest("[data-bp-zoom]"); if (b) zoomTo(zoomT(camDist()) + Number(b.dataset.bpZoom) * .14, true); });
   const zoomAt = e => { const r = ztrack.getBoundingClientRect(); zoomTo(1 - (e.clientY - r.top) / r.height, false); };
   on(ztrack, "pointerdown", e => { zoomDrag = true; ztrack.setPointerCapture(e.pointerId); zoomAt(e); e.preventDefault(); });
   on(ztrack, "pointermove", e => { if (zoomDrag) zoomAt(e); });
@@ -1262,7 +1365,7 @@ export async function mountVerify(root, opts = {}) {
       if (o.markBot) o.markBot.material.color.set(SITE_COL[siteKey(r)]);
       if (!o.tagEl) continue; o.tagEl.classList.toggle("w-ok", r?.status === "ok"); o.tagEl.classList.toggle("w-bad", r?.status === "bad");
     }
-    tally();
+    tally(); syncPins();
     if (typeof renderSup === "function") renderSup();
   }
 
@@ -2157,7 +2260,7 @@ export async function mountVerify(root, opts = {}) {
   on(renderer.domElement, "pointerup", e => {
     if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6) return;
     toPtr(e); ray.setFromCamera(ptr, camera);
-    if(bp)return;
+    if(bp){ if(measuring)measureTap(); else closeCard(); return; }
     if(inside){
       const door=ray.intersectObjects(interior.hits,false)[0]?.object.userData.door;
       if(door)showInside(door);
@@ -2172,7 +2275,7 @@ export async function mountVerify(root, opts = {}) {
     if (tab === "workshop") { setTab(returnTab); return; }
     if (inside) {leaveInside();goHome();return;}
     if (elevAt >= 0) {leaveElev();goHome();return;}
-    if (bp) {leaveBlueprint();goHome();return;}
+    if (bp) { if (pinSel) {closeCard();return;} if (measuring) {setMeasuring(false);return;} leaveBlueprint();goHome();return;}
     if (toolsEl.classList.contains("more-open")) { setMore(false); return; }
     if (!$(".vf-modal").hidden) { $(".vf-modal").hidden = true; return; }
     if (list.classList.contains("show")) { list.classList.remove("show"); return; }
