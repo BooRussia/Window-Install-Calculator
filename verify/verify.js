@@ -430,7 +430,7 @@ export async function mountVerify(root, opts = {}) {
         <button class="vf-btn" data-vf="list">${icon("M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5")} Openings</button>
         <button class="vf-btn vf-morebtn" data-vf="more" aria-haspopup="true" aria-expanded="false">More <i>▾</i></button>
         <div class="vf-sec" role="menu">
-          <div class="vf-msec"><small>View</small><div>${[["home","House"],["unbox","Unboxed"],["top","Top"],...(M.interior?.doors?.length?[["inside","Inside"]]:[]),...(ELEVS.length?[["elev","Elevations"]]:[])].map(([k,t]) => `<button data-vf="${k}" data-view class="${k === "home" ? "on" : ""}">${t}</button>`).join("")}</div></div>
+          <div class="vf-msec"><small>View</small><div>${[["home","House"],["unbox","Unboxed"],["top","Blueprint"],...(M.interior?.doors?.length?[["inside","Inside"]]:[]),...(ELEVS.length?[["elev","Elevations"]]:[])].map(([k,t]) => `<button data-vf="${k}" data-view class="${k === "home" ? "on" : ""}">${t}</button>`).join("")}</div></div>
           <div class="vf-msec"><small>Sizes shown</small><div><button data-l="mo" class="mo"><i></i>Masonry</button><button data-l="ro" class="ro"><i></i>Rough</button><button data-l="unit" class="unit"><i></i>Unit</button></div></div>
           <button class="vf-btn vf-mitem" data-vf="key">Color key</button>
           ${opts.library ? '<button class="vf-btn vf-mitem" data-vf="save-job">Save job</button>' : ""}
@@ -452,13 +452,24 @@ export async function mountVerify(root, opts = {}) {
       <div class="vf-views" aria-label="Camera views">
         <button data-vf="home" class="on">${icon("M3 10l9-7 9 7v11H3zM9 21v-8h6v8")}House</button>
         <button data-vf="unbox">${icon("M2 5h20v14H2zM8 5v14M16 5v14")}Unboxed</button>
-        <button data-vf="top">${icon("M3 3h18v18H3zM3 12h9v9M12 3v5h9")}Top</button>
+        <button data-vf="top">${icon("M3 4h18v16H3zM3 10h7v10M10 4v4M14 14h7M14 10v10")}Blueprint</button>
         ${M.interior?.doors?.length?'<button data-vf="inside">Inside</button>':""}
         ${ELEVS.length?`<button data-vf="elev">${icon("M3 21h18M5 21V9l7-5 7 5v12M9 21v-6h6v6")}Elevations</button>`:""}
       </div>
       <div class="vf-inside" hidden></div>
       <div class="vf-inside vf-tour" hidden></div>
       <div class="vf-plan-msg" role="status" hidden></div>
+      <div class="vf-zoom" hidden aria-label="Zoom">
+        <button data-bp-zoom="1" aria-label="Zoom in">+</button>
+        <div class="vf-ztrack" role="slider" aria-label="Zoom" aria-valuemin="0" aria-valuemax="100" tabindex="0"><i></i><b></b></div>
+        <button data-bp-zoom="-1" aria-label="Zoom out">−</button>
+      </div>
+      <div class="vf-bpbar" hidden>
+        <button data-bp="fit" title="Fit the whole house">${icon("M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5")}<span>Fit</span></button>
+        ${M.plan || opts.savePlan ? `<button data-bp="model" aria-pressed="false" title="Hide the house to see only the floor plan"${M.plan ? "" : " hidden"}>${icon("M3 10l9-7 9 7v11H3z")}<span>Hide house</span></button>
+        <button data-bp="plan" aria-pressed="true" title="Floor plan on or off"${M.plan ? "" : " hidden"}>${icon("M4 4h16v16H4zM4 12h8M12 4v16")}<span>Plan</span></button>` : ""}
+        <button data-bp="done" class="done">Done</button>
+      </div>
       <div class="vf-progress"></div>
       <nav class="vf-jump" aria-label="Openings on this wall" hidden></nav>
       <aside class="vf-list"></aside>
@@ -1073,6 +1084,7 @@ export async function mountVerify(root, opts = {}) {
     $('[data-vf="plan"]')?.classList.toggle("on", v);
     // Turning it on should show it: take the roof off unless already looking from above.
     if (v && roofGroup.visible && !topView && !inside) { roofGroup.visible = false; $('[data-vf="roof"]').classList.remove("on"); }
+    if (bp) syncPlanChip();
     invalidate();
   }
   async function addPlan(file) {
@@ -1085,7 +1097,7 @@ export async function mountVerify(root, opts = {}) {
       const plan = await planMod.planFromPdf(pdfjs, file, M, t => planNote(t));
       if (disposed) return;
       await opts.savePlan(plan);
-      M.plan = plan; await setPlan(plan);
+      M.plan = plan; await setPlan(plan); placePaper(); BP_PTS.push(W(plan.x, plan.y), W(plan.x + plan.w, plan.y + plan.h));
       const pb = $('[data-vf="plan"]'); pb.hidden = false; btn.textContent = "Replace floor plan";
       setPlanOn(true); $('[data-vf="top"]').click();
       planNote("Floor plan added · page " + plan.page, 4000);
@@ -1127,6 +1139,92 @@ export async function mountVerify(root, opts = {}) {
     const dir = new THREE.Vector3(e.n[0], .2, e.n[1]).normalize();
     updateView(); flyTo(fitPos(T, dir, TOUR_PTS, 30), T, 700);
   }
+
+  /* ---- Blueprint mode: locked top-down plan you slide with one finger ---- */
+  let bp = false, modelHidden = false, bpSaved = null, bpNear = 8, bpFar = 200, zoomDrag = false;
+  const bpBar = $(".vf-bpbar"), zoomEl = $(".vf-zoom"), ztrack = $(".vf-ztrack");
+  const BP_PTS = M.outline.map(p => W(p[0], p[1], 0)).concat(M.plan ? [W(M.plan.x, M.plan.y), W(M.plan.x + M.plan.w, M.plan.y + M.plan.h)] : []);
+  // a light sheet under the plan when the house is hidden, so the lines read in every theme
+  const paper = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: themeName === "dark" ? 0xe9e6de : 0xffffff, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+  paper.rotation.x = -Math.PI / 2; paper.visible = false; scene.add(paper);
+  function placePaper() { const P = M.plan; if (!P) return; paper.scale.set(P.w + 6, P.h + 6, 1); paper.position.copy(W(P.x + P.w / 2, P.y + P.h / 2, -0.03)); }
+  placePaper();
+  const camDist = () => camera.position.distanceTo(controls.target);
+  const zoomT = d => Math.max(0, Math.min(1, Math.log(bpFar / d) / Math.log(bpFar / bpNear)));
+  function syncZoom() {
+    if (!bp) return;
+    const t = zoomT(camDist());
+    ztrack.style.setProperty("--z", t.toFixed(4)); ztrack.setAttribute("aria-valuenow", Math.round(t * 100));
+  }
+  function zoomTo(t, animate) {
+    t = Math.max(0, Math.min(1, t));
+    const d = bpFar * Math.pow(bpNear / bpFar, t), dir = camera.position.clone().sub(controls.target).normalize();
+    const pos = controls.target.clone().addScaledVector(dir, d);
+    if (animate) flyTo(pos, controls.target.clone(), 260); else { tweens.delete("cam"); camera.position.copy(pos); }
+    syncZoom(); invalidate();
+  }
+  function bpFit() {
+    const T = HOME_T.clone(); T.y = 0;
+    const pos = fitPos(T, flatDir, BP_PTS, 30);
+    bpFar = Math.max(60, pos.distanceTo(T) * 1.7); bpNear = 7;
+    controls.minDistance = bpNear * .95; controls.maxDistance = bpFar * 1.02;
+    flyTo(pos, T, 600);
+  }
+  function setModelHidden(v) {
+    modelHidden = v && !!M.plan;
+    slab.visible = wallGroup.visible = openGroup.visible = !modelHidden;
+    for (const m of ghostables) m.visible = !modelHidden;
+    if (modelHidden && !planOn) setPlanOn(true);
+    const b = bpBar.querySelector('[data-bp="model"]');
+    if (b) { b.setAttribute("aria-pressed", String(modelHidden)); b.classList.toggle("on", modelHidden); b.querySelector("span").textContent = modelHidden ? "Show house" : "Hide house"; }
+    $(".vf").classList.toggle("bp-plain", modelHidden);
+    invalidate();
+  }
+  function syncPlanChip() {
+    const pb = bpBar.querySelector('[data-bp="plan"]'), mb = bpBar.querySelector('[data-bp="model"]');
+    if (pb) { pb.hidden = !M.plan; pb.setAttribute("aria-pressed", String(planOn)); pb.classList.toggle("on", planOn); }
+    if (mb) mb.hidden = !M.plan;
+  }
+  function enterBlueprint() {
+    if (inside) leaveInside(); leaveElev();
+    if (unboxed || tweens.has("fold")) setUnboxed(false, true);
+    overview(); list.classList.remove("show"); list.classList.add("hide");
+    topView = true; viewButtons();
+    roofGroup.visible = false; $('[data-vf="roof"]').classList.remove("on");
+    if (!bp) {
+      bpSaved = { L: controls.mouseButtons.LEFT, T1: controls.touches.ONE, T2: controls.touches.TWO, min: controls.minDistance, max: controls.maxDistance };
+      bp = true;
+      controls.enableRotate = false;
+      controls.mouseButtons.LEFT = THREE.MOUSE.PAN; controls.touches.ONE = THREE.TOUCH.PAN; controls.touches.TWO = THREE.TOUCH.DOLLY_PAN;
+      $(".vf").classList.add("blueprint"); bpBar.hidden = false; zoomEl.hidden = false;
+    }
+    syncPlanChip(); bpFit();
+  }
+  function leaveBlueprint() {
+    if (!bp) return;
+    bp = false; if (modelHidden) setModelHidden(false);
+    controls.enableRotate = true;
+    Object.assign(controls.mouseButtons, { LEFT: bpSaved.L }); Object.assign(controls.touches, { ONE: bpSaved.T1, TWO: bpSaved.T2 });
+    controls.minDistance = bpSaved.min; controls.maxDistance = bpSaved.max;
+    $(".vf").classList.remove("blueprint"); bpBar.hidden = true; zoomEl.hidden = true;
+    topView = false; viewButtons(); invalidate();
+  }
+  on(controls, "change", syncZoom);
+  on(bpBar, "click", e => {
+    const b = e.target.closest("[data-bp]"); if (!b) return;
+    const k = b.dataset.bp;
+    if (k === "fit") bpFit();
+    else if (k === "model") setModelHidden(!modelHidden);
+    else if (k === "plan") { setPlanOn(!planOn); if (!planOn && modelHidden) setModelHidden(false); syncPlanChip(); }
+    else if (k === "done") { leaveBlueprint(); goHome(); }
+  });
+  on(zoomEl, "click", e => { const b = e.target.closest("[data-bp-zoom]"); if (b) zoomTo(zoomT(camDist()) + Number(b.dataset.bpZoom) * .14, true); });
+  const zoomAt = e => { const r = ztrack.getBoundingClientRect(); zoomTo(1 - (e.clientY - r.top) / r.height, false); };
+  on(ztrack, "pointerdown", e => { zoomDrag = true; ztrack.setPointerCapture(e.pointerId); zoomAt(e); e.preventDefault(); });
+  on(ztrack, "pointermove", e => { if (zoomDrag) zoomAt(e); });
+  on(ztrack, "pointerup", () => { zoomDrag = false; });
+  on(ztrack, "pointercancel", () => { zoomDrag = false; });
+  on(ztrack, "keydown", e => { const k = { ArrowUp: .05, ArrowRight: .05, ArrowDown: -.05, ArrowLeft: -.05 }[e.key]; if (k) { zoomTo(zoomT(camDist()) + k, false); e.preventDefault(); } });
 
   const WKEY = "anchor_verify_walk_" + job.job.slug;
   let walkState = (() => { try { const v = JSON.parse(localStorage.getItem(WKEY)) || {}; return { mode: v.mode || "mo", i: v.i || 0 }; } catch (_) { return { mode: "mo", i: 0 }; } })();
@@ -1691,6 +1789,7 @@ export async function mountVerify(root, opts = {}) {
     if(a==="addplan"){$("[data-plan-file]").click();return;}
     if(inside && ["home","top","unbox","roof","list","walk","supplier","gohome"].includes(a))leaveInside();
     if(elevAt>=0 && ["home","top","unbox","list","walk","supplier","gohome"].includes(a))leaveElev();
+    if(bp && ["home","unbox","inside","elev","list","walk","supplier","gohome","roof"].includes(a))leaveBlueprint();
     if (a === "more") { setMore(!toolsEl.classList.contains("more-open")); return; }
     if (a === "jobs") saveJob(true);
     else if (a === "save-job") saveJob();
@@ -1715,11 +1814,7 @@ export async function mountVerify(root, opts = {}) {
       else { roofGroup.visible = true; $('[data-vf="roof"]').classList.add("on"); overview(); }
     }
     else if (a === "unbox" || a === "allwalls") { if (unboxed) overview(); else setUnboxed(true); }
-    else if (a === "top") {
-      if (unboxed || tweens.has("fold")) setUnboxed(false,true);
-      overview(); topView = true; viewButtons(); roofGroup.visible = false; $('[data-vf="roof"]').classList.remove("on");
-      flyTo(fitPos(HOME_T, flatDir, HOME_PTS, 55), HOME_T);
-    }
+    else if (a === "top") enterBlueprint();
     else if (a === "roof") { roofGroup.visible = !roofGroup.visible; b.classList.toggle("on", roofGroup.visible); }
     else if (a === "tags") { showTags = !showTags; b.classList.toggle("on", showTags); }
     else if (a === "rules" || a === "roofChecks") {
@@ -2062,6 +2157,7 @@ export async function mountVerify(root, opts = {}) {
   on(renderer.domElement, "pointerup", e => {
     if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6) return;
     toPtr(e); ray.setFromCamera(ptr, camera);
+    if(bp)return;
     if(inside){
       const door=ray.intersectObjects(interior.hits,false)[0]?.object.userData.door;
       if(door)showInside(door);
@@ -2076,6 +2172,7 @@ export async function mountVerify(root, opts = {}) {
     if (tab === "workshop") { setTab(returnTab); return; }
     if (inside) {leaveInside();goHome();return;}
     if (elevAt >= 0) {leaveElev();goHome();return;}
+    if (bp) {leaveBlueprint();goHome();return;}
     if (toolsEl.classList.contains("more-open")) { setMore(false); return; }
     if (!$(".vf-modal").hidden) { $(".vf-modal").hidden = true; return; }
     if (list.classList.contains("show")) { list.classList.remove("show"); return; }
@@ -2131,17 +2228,18 @@ export async function mountVerify(root, opts = {}) {
     dirty = tweens.size > 0;
     const near = Math.min(2, Math.max(.1, camera.position.distanceTo(controls.target) * .015));
     if (Math.abs(near - camera.near) > .02) { camera.near = near; camera.updateProjectionMatrix(); }
-    if(interior)interior.group.visible=!roofGroup.visible && !unboxed && !foldK && !walking;
+    if(interior)interior.group.visible=!roofGroup.visible && !unboxed && !foldK && !walking && !modelHidden;
     { const planView = topView || inside; if (!planView) shadowOverride = null;
       const want = planView ? !!shadowOverride : shadowPref;
       if (sun.castShadow !== want) { sun.castShadow = want; shadowCatcher.visible = want; $('[data-vf="shadows"]')?.classList.toggle("on", want); } }
+    paper.visible = bp && modelHidden && planOn && planReady;
     planMesh.visible = planOn && planReady && (!roofGroup.visible || topView || inside) && !unboxed && !foldK;
     elevLabels.forEach(l => l.visible = !inside && !selected && !unboxed && !foldK);
     flatLabels.forEach(l => l.visible = unboxed && foldK === 1 && !selected);
     renderer.render(scene, camera);
     // Use the same world transforms as the rendered walls, even just after refolding.
     camera.getWorldDirection(viewDir);
-    for (const o of tagPriority) o.tagObj.visible = !inside && headVisible(o);
+    for (const o of tagPriority) o.tagObj.visible = !inside && !bp && headVisible(o);
     labelR.render(scene, camera);
     // Reserve label space for flagged openings first when zoomed out.
     const used = unboxed ? flatLabels.filter(l => l.visible).map(l => l.element.getBoundingClientRect()) : [];
