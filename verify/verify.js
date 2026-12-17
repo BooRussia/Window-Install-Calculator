@@ -388,6 +388,10 @@ export async function mountVerify(root, opts = {}) {
   // Floor plan overlay: on unless this device turned it off.
   const PLAN_KEY = "anchor_verify_plan";
   let planOn = (() => { try { return localStorage.getItem(PLAN_KEY) !== "off"; } catch (_) { return true; } })();
+  // Shadows: on by default, off automatically in Top and Inside so the floor plan reads cleanly.
+  const SHADOW_KEY = "anchor_verify_shadows";
+  let shadowPref = (() => { try { return localStorage.getItem(SHADOW_KEY) !== "off"; } catch (_) { return true; } })();
+  let shadowOverride = null;   // a tap on Shadows while in Top/Inside, until you leave that view
   const ELEVS = (M.elevations || []).map(([t, x, y]) => {
     const dx = x - M.center[0], dz = y - M.center[1];
     const n = Math.abs(dx) > Math.abs(dz) ? [Math.sign(dx), 0] : [0, Math.sign(dz)];
@@ -432,6 +436,7 @@ export async function mountVerify(root, opts = {}) {
           ${opts.library ? '<button class="vf-btn vf-mitem" data-vf="save-job">Save job</button>' : ""}
           ${opts.share ? `<button class="vf-btn" data-vf="share">Share</button>` : ""}
           <button class="vf-btn on" data-vf="roof">Roof</button>
+          <button class="vf-btn${shadowPref ? " on" : ""}" data-vf="shadows" title="Off automatically in Top and Inside views">Shadows</button>
           <button class="vf-btn${planOn ? " on" : ""}" data-vf="plan" title="Floor plan on the floor when the roof is off or in Top view"${M.plan ? "" : " hidden"}>Floor plan</button>
           ${opts.savePlan && opts.loadPdf ? `<button class="vf-btn" data-vf="addplan" title="Line up this job's floor plan PDF with the model">${M.plan ? "Replace floor plan" : "Add floor plan"}</button><input type="file" accept="application/pdf,.pdf" data-plan-file hidden>` : ""}
           <button class="vf-btn on" data-vf="tags">Tags</button>
@@ -1678,6 +1683,11 @@ export async function mountVerify(root, opts = {}) {
     if(a==="inside"){leaveElev();showInside();return;}
     if(a==="elev"){showElev(elevAt<0?0:elevAt);return;}
     if(a==="plan"){setPlanOn(!planOn);return;}
+    if(a==="shadows"){
+      if(topView||inside) shadowOverride=!sun.castShadow;
+      else { shadowPref=!shadowPref; try{localStorage.setItem(SHADOW_KEY,shadowPref?"on":"off");}catch(_){} }
+      invalidate();return;
+    }
     if(a==="addplan"){$("[data-plan-file]").click();return;}
     if(inside && ["home","top","unbox","roof","list","walk","supplier","gohome"].includes(a))leaveInside();
     if(elevAt>=0 && ["home","top","unbox","list","walk","supplier","gohome"].includes(a))leaveElev();
@@ -2122,6 +2132,9 @@ export async function mountVerify(root, opts = {}) {
     const near = Math.min(2, Math.max(.1, camera.position.distanceTo(controls.target) * .015));
     if (Math.abs(near - camera.near) > .02) { camera.near = near; camera.updateProjectionMatrix(); }
     if(interior)interior.group.visible=!roofGroup.visible && !unboxed && !foldK && !walking;
+    { const planView = topView || inside; if (!planView) shadowOverride = null;
+      const want = planView ? !!shadowOverride : shadowPref;
+      if (sun.castShadow !== want) { sun.castShadow = want; shadowCatcher.visible = want; $('[data-vf="shadows"]')?.classList.toggle("on", want); } }
     planMesh.visible = planOn && planReady && (!roofGroup.visible || topView || inside) && !unboxed && !foldK;
     elevLabels.forEach(l => l.visible = !inside && !selected && !unboxed && !foldK);
     flatLabels.forEach(l => l.visible = unboxed && foldK === 1 && !selected);
