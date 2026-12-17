@@ -1165,10 +1165,11 @@ export async function mountVerify(root, opts = {}) {
   const loadBpView = () => { try { const v = JSON.parse(localStorage.getItem(VIEW_KEY)); return v && [v.x, v.z, v.d].every(Number.isFinite) ? v : null; } catch (_) { return null; } };
   const bpBar = $(".vf-bpbar"), zoomEl = $(".vf-zoom"), ztrack = $(".vf-ztrack");
   const BP_PTS = M.outline.map(p => W(p[0], p[1], 0)).concat(M.plan ? [W(M.plan.x, M.plan.y), W(M.plan.x + M.plan.w, M.plan.y + M.plan.h)] : []);
-  // a light sheet under the plan when the house is hidden, so the lines read in every theme
+  // a light sheet under the plan in Blueprint, so the lines read in every theme — outside the
+  // house too (lanai, slider pockets). It sits just above the ground, so the floor slab covers it indoors.
   const paper = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: themeName === "dark" ? 0xe9e6de : 0xffffff, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
   paper.rotation.x = -Math.PI / 2; paper.visible = false; scene.add(paper);
-  function placePaper() { const P = M.plan; if (!P) return; paper.scale.set(P.w + 6, P.h + 6, 1); paper.position.copy(W(P.x + P.w / 2, P.y + P.h / 2, -0.03)); }
+  function placePaper() { const P = M.plan; if (!P) return; paper.scale.set(P.w + 6, P.h + 6, 1); paper.position.copy(W(P.x + P.w / 2, P.y + P.h / 2, -0.45)); }
   placePaper();
   const camDist = () => camera.position.distanceTo(controls.target);
   const zoomT = d => Math.max(0, Math.min(1, Math.log(bpFar / d) / Math.log(bpFar / bpNear)));
@@ -2414,7 +2415,7 @@ export async function mountVerify(root, opts = {}) {
     { const planView = topView || inside; if (!planView) shadowOverride = null;
       const want = planView ? !!shadowOverride : shadowPref;
       if (sun.castShadow !== want) { sun.castShadow = want; shadowCatcher.visible = want; $('[data-vf="shadows"]')?.classList.toggle("on", want); } }
-    paper.visible = bp && modelHidden && planOn && planReady;
+    paper.visible = bp && planOn && planReady;
     planMesh.visible = planOn && planReady && (!roofGroup.visible || topView || inside) && !unboxed && !foldK;
     elevLabels.forEach(l => l.visible = !inside && !selected && !unboxed && !foldK);
     flatLabels.forEach(l => l.visible = unboxed && foldK === 1 && !selected);
