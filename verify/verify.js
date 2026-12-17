@@ -385,6 +385,20 @@ export async function mountVerify(root, opts = {}) {
   const invalidate = () => { dirty = true; };
   const on = (t, ev, fn, o) => { t.addEventListener(ev, fn, o); disposers.push(() => t.removeEventListener(ev, fn, o)); };
 
+  // Floor plan overlay: on unless this device turned it off.
+  const PLAN_KEY = "anchor_verify_plan";
+  let planOn = (() => { try { return localStorage.getItem(PLAN_KEY) !== "off"; } catch (_) { return true; } })();
+  const ELEVS = (M.elevations || []).map(([t, x, y]) => {
+    const dx = x - M.center[0], dz = y - M.center[1];
+    const n = Math.abs(dx) > Math.abs(dz) ? [Math.sign(dx), 0] : [0, Math.sign(dz)];
+    return { t: String(t), n, a: Math.atan2(n[1], n[0]) };
+  });
+  { // Front, then the right side (seen from the street), rear and left
+    const f = ELEVS.findIndex(e => /front/i.test(e.t)), a0 = f >= 0 ? ELEVS[f].a : 0, T = 2 * Math.PI;
+    const turn = e => (((a0 - e.a) % T) + T + 1e-9) % T;
+    ELEVS.sort((p, q) => turn(p) - turn(q));
+  }
+
   /* ---------------- DOM shell ---------------- */
   const { confirmed, remaining, updateStatus, record } = orderDecisions(opts.reviews);
   job.openings.forEach(updateStatus);
@@ -412,12 +426,14 @@ export async function mountVerify(root, opts = {}) {
         <button class="vf-btn" data-vf="list">${icon("M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5")} Openings</button>
         <button class="vf-btn vf-morebtn" data-vf="more" aria-haspopup="true" aria-expanded="false">More <i>▾</i></button>
         <div class="vf-sec" role="menu">
-          <div class="vf-msec"><small>View</small><div>${[["home","House"],["unbox","Unboxed"],["top","Top"],...(M.interior?.doors?.length?[["inside","Inside"]]:[])].map(([k,t]) => `<button data-vf="${k}" data-view class="${k === "home" ? "on" : ""}">${t}</button>`).join("")}</div></div>
+          <div class="vf-msec"><small>View</small><div>${[["home","House"],["unbox","Unboxed"],["top","Top"],...(M.interior?.doors?.length?[["inside","Inside"]]:[]),...(ELEVS.length?[["elev","Elevations"]]:[])].map(([k,t]) => `<button data-vf="${k}" data-view class="${k === "home" ? "on" : ""}">${t}</button>`).join("")}</div></div>
           <div class="vf-msec"><small>Sizes shown</small><div><button data-l="mo" class="mo"><i></i>Masonry</button><button data-l="ro" class="ro"><i></i>Rough</button><button data-l="unit" class="unit"><i></i>Unit</button></div></div>
           <button class="vf-btn vf-mitem" data-vf="key">Color key</button>
           ${opts.library ? '<button class="vf-btn vf-mitem" data-vf="save-job">Save job</button>' : ""}
           ${opts.share ? `<button class="vf-btn" data-vf="share">Share</button>` : ""}
           <button class="vf-btn on" data-vf="roof">Roof</button>
+          <button class="vf-btn${planOn ? " on" : ""}" data-vf="plan" title="Floor plan on the floor when the roof is off or in Top view"${M.plan ? "" : " hidden"}>Floor plan</button>
+          ${opts.savePlan && opts.loadPdf ? `<button class="vf-btn" data-vf="addplan" title="Line up this job's floor plan PDF with the model">${M.plan ? "Replace floor plan" : "Add floor plan"}</button><input type="file" accept="application/pdf,.pdf" data-plan-file hidden>` : ""}
           <button class="vf-btn on" data-vf="tags">Tags</button>
           <button class="vf-btn" data-vf="roofChecks">Roof checks<span class="vf-badge" data-roof-count hidden></span></button>
           <button class="vf-btn" data-vf="rules">Rules</button>
@@ -433,8 +449,11 @@ export async function mountVerify(root, opts = {}) {
         <button data-vf="unbox">${icon("M2 5h20v14H2zM8 5v14M16 5v14")}Unboxed</button>
         <button data-vf="top">${icon("M3 3h18v18H3zM3 12h9v9M12 3v5h9")}Top</button>
         ${M.interior?.doors?.length?'<button data-vf="inside">Inside</button>':""}
+        ${ELEVS.length?`<button data-vf="elev">${icon("M3 21h18M5 21V9l7-5 7 5v12M9 21v-6h6v6")}Elevations</button>`:""}
       </div>
       <div class="vf-inside" hidden></div>
+      <div class="vf-inside vf-tour" hidden></div>
+      <div class="vf-plan-msg" role="status" hidden></div>
       <div class="vf-progress"></div>
       <nav class="vf-jump" aria-label="Openings on this wall" hidden></nav>
       <aside class="vf-list"></aside>
@@ -1017,6 +1036,93 @@ export async function mountVerify(root, opts = {}) {
     if(!d)pos.sub(target).multiplyScalar(size().w<650?1.2:1.1).add(target);
     updateView();flyTo(pos,target,550);
   }
+  /* ---- floor plan overlay ---- */
+  const planMod = M.plan || opts.savePlan ? await import("./plan.js") : null;
+  const planMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({
+    transparent: true, depthWrite: false, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 }));
+  planMesh.rotation.x = -Math.PI / 2; planMesh.visible = false; planMesh.renderOrder = 1; scene.add(planMesh);
+  let planReady = false;
+  function setPlan(plan) {
+    planReady = false;
+    if (!plan || !planMod || !/^data:image\/(webp|jpeg|png);base64,/.test(plan.src || "") || ![plan.x, plan.y, plan.w, plan.h].every(Number.isFinite)) return Promise.resolve(false);
+    return new Promise(res => {
+      const img = new Image();
+      img.onload = () => {
+        if (disposed) return res(false);
+        const tex = new THREE.CanvasTexture(planMod.keyPlan(img));
+        tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+        const old = planMesh.material.map; planMesh.material.map = tex; planMesh.material.needsUpdate = true; if (old) old.dispose();
+        planMesh.scale.set(plan.w, plan.h, 1);
+        planMesh.position.copy(W(plan.x + plan.w / 2, plan.y + plan.h / 2, -0.015));
+        planReady = true; invalidate(); res(true);
+      };
+      img.onerror = () => res(false);
+      img.src = plan.src;
+    });
+  }
+  setPlan(M.plan);
+  const planMsg = $(".vf-plan-msg");
+  function planNote(t, ms) { planMsg.textContent = t || ""; planMsg.hidden = !t; clearTimeout(planNote.t); if (t && ms) planNote.t = setTimeout(() => { if (!disposed) planMsg.hidden = true; }, ms); }
+  function setPlanOn(v) {
+    planOn = v; try { localStorage.setItem(PLAN_KEY, v ? "on" : "off"); } catch (_) {}
+    $('[data-vf="plan"]')?.classList.toggle("on", v);
+    // Turning it on should show it: take the roof off unless already looking from above.
+    if (v && roofGroup.visible && !topView && !inside) { roofGroup.visible = false; $('[data-vf="roof"]').classList.remove("on"); }
+    invalidate();
+  }
+  async function addPlan(file) {
+    const btn = $('[data-vf="addplan"]');
+    try {
+      if (!file) return;
+      if (file.size > 60 * 1024 * 1024) throw new Error("That PDF is over 60 MB.");
+      btn.disabled = true; planNote("Reading plan…");
+      const pdfjs = await opts.loadPdf();
+      const plan = await planMod.planFromPdf(pdfjs, file, M, t => planNote(t));
+      if (disposed) return;
+      await opts.savePlan(plan);
+      M.plan = plan; await setPlan(plan);
+      const pb = $('[data-vf="plan"]'); pb.hidden = false; btn.textContent = "Replace floor plan";
+      setPlanOn(true); $('[data-vf="top"]').click();
+      planNote("Floor plan added · page " + plan.page, 4000);
+    } catch (e) { console.error("[verify] plan", e); planNote(e.message || "Could not add the floor plan.", 7000); }
+    finally { if (!disposed) btn.disabled = false; }
+  }
+
+  const planFile = $("[data-plan-file]");
+  if (planFile) on(planFile, "change", () => { const f = planFile.files[0]; planFile.value = ""; addPlan(f); });
+
+  /* ---- elevation tour: face each side of the house in turn ---- */
+  let elevAt = -1;
+  const TOUR_PTS = M.outline.flatMap(p => [W(p[0], p[1], 0), W(p[0], p[1], 20)]);
+  const cap = t => t.toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
+  const elevEl = $(".vf-tour");
+  function leaveElev() {
+    if (elevAt < 0) return;
+    elevAt = -1; elevEl.hidden = true; $(".vf").classList.remove("touring"); viewButtons();
+  }
+  function showElev(i) {
+    if (!ELEVS.length) return;
+    if (elevAt < 0) {
+      if (inside) leaveInside();
+      if (unboxed || tweens.has("fold")) setUnboxed(false, true);
+      overview(); list.classList.remove("show"); list.classList.add("hide");
+      roofGroup.visible = true; $('[data-vf="roof"]').classList.add("on");
+    }
+    elevAt = (i + ELEVS.length) % ELEVS.length;
+    const e = ELEVS[elevAt];
+    elevEl.hidden = false; $(".vf").classList.add("touring");
+    elevEl.innerHTML = `<div><b>${esc(cap(e.t))} elevation</b><span>${elevAt + 1} of ${ELEVS.length}</span></div>
+      <div><button data-elev-step="-1" aria-label="Previous elevation">‹</button>
+      <select aria-label="Choose elevation">${ELEVS.map((o, k) => `<option value="${k}" ${k === elevAt ? "selected" : ""}>${esc(cap(o.t))}</option>`).join("")}</select>
+      <button data-elev-step="1" aria-label="Next elevation">›</button></div>`;
+    elevEl.querySelector("select").onchange = ev => showElev(Number(ev.target.value));
+    elevEl.querySelectorAll("button").forEach(b => b.onclick = () => showElev(elevAt + Number(b.dataset.elevStep)));
+    viewButtons();
+    const T = HOME_T.clone(); T.y = 7;
+    const dir = new THREE.Vector3(e.n[0], .2, e.n[1]).normalize();
+    updateView(); flyTo(fitPos(T, dir, TOUR_PTS, 30), T, 700);
+  }
+
   const WKEY = "anchor_verify_walk_" + job.job.slug;
   let walkState = (() => { try { const v = JSON.parse(localStorage.getItem(WKEY)) || {}; return { mode: v.mode || "mo", i: v.i || 0 }; } catch (_) { return { mode: "mo", i: 0 }; } })();
   walkState.results = store.results || {};
@@ -1139,7 +1245,7 @@ export async function mountVerify(root, opts = {}) {
 
   function select(o) {
     if (!o || !o.g) return;
-    leaveInside();
+    leaveInside(); leaveElev();
     jump.hidden = true;
     if (walking) { const j = walkOrder.indexOf(o); if (j >= 0) walkGo(j); return; }
     if (tab !== "3d") setTab("3d");
@@ -1263,7 +1369,7 @@ export async function mountVerify(root, opts = {}) {
     return { pos: target.clone().addScaledVector(flatDir, Math.max(12,dist * 1.02)), target };
   }
   function viewButtons() {
-    const active = inside ? "inside" : unboxed ? "unbox" : topView ? "top" : "home";
+    const active = inside ? "inside" : elevAt >= 0 ? "elev" : unboxed ? "unbox" : topView ? "top" : "home";
     $$(".vf-views button, .vf-msec [data-view]").forEach(b => { b.classList.toggle("on",b.dataset.vf === active); b.setAttribute("aria-pressed",String(b.dataset.vf === active)); });
   }
   function setUnboxed(v, instant = false) {
@@ -1569,8 +1675,12 @@ export async function mountVerify(root, opts = {}) {
     // any other tap closes the menu, except the Sizes chips, which toggle in place
     if (toolsEl.classList.contains("more-open") && (!b || b.dataset.vf !== "more") && !e.target.closest(".vf-msec [data-l]")) setMore(false);
     if (!b) return; const a = b.dataset.vf;
-    if(a==="inside"){showInside();return;}
+    if(a==="inside"){leaveElev();showInside();return;}
+    if(a==="elev"){showElev(elevAt<0?0:elevAt);return;}
+    if(a==="plan"){setPlanOn(!planOn);return;}
+    if(a==="addplan"){$("[data-plan-file]").click();return;}
     if(inside && ["home","top","unbox","roof","list","walk","supplier","gohome"].includes(a))leaveInside();
+    if(elevAt>=0 && ["home","top","unbox","list","walk","supplier","gohome"].includes(a))leaveElev();
     if (a === "more") { setMore(!toolsEl.classList.contains("more-open")); return; }
     if (a === "jobs") saveJob(true);
     else if (a === "save-job") saveJob();
@@ -1955,6 +2065,7 @@ export async function mountVerify(root, opts = {}) {
     if (e.key !== "Escape") return;
     if (tab === "workshop") { setTab(returnTab); return; }
     if (inside) {leaveInside();goHome();return;}
+    if (elevAt >= 0) {leaveElev();goHome();return;}
     if (toolsEl.classList.contains("more-open")) { setMore(false); return; }
     if (!$(".vf-modal").hidden) { $(".vf-modal").hidden = true; return; }
     if (list.classList.contains("show")) { list.classList.remove("show"); return; }
@@ -2011,6 +2122,7 @@ export async function mountVerify(root, opts = {}) {
     const near = Math.min(2, Math.max(.1, camera.position.distanceTo(controls.target) * .015));
     if (Math.abs(near - camera.near) > .02) { camera.near = near; camera.updateProjectionMatrix(); }
     if(interior)interior.group.visible=!roofGroup.visible && !unboxed && !foldK && !walking;
+    planMesh.visible = planOn && planReady && (!roofGroup.visible || topView || inside) && !unboxed && !foldK;
     elevLabels.forEach(l => l.visible = !inside && !selected && !unboxed && !foldK);
     flatLabels.forEach(l => l.visible = unboxed && foldK === 1 && !selected);
     renderer.render(scene, camera);

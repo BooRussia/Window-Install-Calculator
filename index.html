@@ -28185,7 +28185,15 @@ async function openVerify(slug, view) {
       history.replaceState({verify:null},"",VERIFY_HASH);
       return openVerify(null);
     },undefined,libraryModule.accountDrafts(sb,workshop.check)) : null;
-    _verifyApp = await mod.mountVerify(s, { jobData: vj.data, store, theme, workshop, library, reviews: reviewError ? null : reviews, saveReview, initialTab: view === "order" ? "order" : "3d", initialView: view, onClose: closeVerify, share: _verifyOwnerShare(vj.id), onSunMode: _verifySunMode, resume: _verifyTakeResume() });
+    const savePlan = workshop ? async plan => {
+      if (!currentUser || isCrewAccount() || isAccountLapsed()) throw new Error("Sign in as the job owner to add a floor plan.");
+      const data = { ...vj.data, model: { ...vj.data.model, plan } };
+      if (JSON.stringify(data).length > 1000000) throw new Error("This floor plan is too large to save.");
+      const { error } = await sb.from("verify_jobs").update({ data, updated_at: new Date().toISOString() }).eq("id", vj.id).eq("user_id", currentUser.id);
+      if (error) throw new Error("Could not save the floor plan. Check your connection and try again.");
+      vj.data = data; _dashVerifyRows = null;
+    } : null;
+    _verifyApp = await mod.mountVerify(s, { jobData: vj.data, store, theme, workshop, library, savePlan, loadPdf: savePlan ? loadPdfJs : null, reviews: reviewError ? null : reviews, saveReview, initialTab: view === "order" ? "order" : "3d", initialView: view, onClose: closeVerify, share: _verifyOwnerShare(vj.id), onSunMode: _verifySunMode, resume: _verifyTakeResume() });
     _verifySlug = slug; _verifyCtx = { id: vj.id, store };
     if (view === "walk") _verifyApp.startWalk(0);
     try { window.track("verify_opened", {}); } catch (_) {}
